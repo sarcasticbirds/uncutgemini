@@ -24,7 +24,8 @@ jobs:
       - uses: sarcasticbird/uncutgemini@v1
         with:
           google-api-key: ${{ secrets.GOOGLE_API_KEY }}
-          model: 'gemini-2.5-flash'
+          model: 'gemini-4-carbon'
+          thinking-level: 'high'
           min-severity: 'NIT'
           trivy-block-on: 'HIGH'
           size-warning: '800'

@@ -8,7 +8,11 @@ inputs:
   model:
     description: 'Gemini model to use'
     required: false
-    default: 'gemini-3.1-pro-preview'
+    default: 'gemini-4-neon'
+  thinking-level:
+    description: 'Gemini thinking level (auto, minimal, low, medium, high, xhigh)'
+    required: false
+    default: 'auto'
   guidelines-file:
     description: 'Path to repo-specific review guidelines (markdown)'
     required: false
@@ -22,7 +26,7 @@ inputs:
     required: false
     default: ''
   exclude-paths:
-    description: 'Comma-separated path patterns excluded from review (docs, lockfiles). Set to "none" to review everything.'
+    description: 'Comma-separated path patterns excluded from review (docs, lockfiles, generated files). Set to "none" to review everything.'
     required: false
     default: ''
   custom-prompt:
@@ -61,6 +65,8 @@ runs:
         INPUT_PR_NUMBER: ${{ inputs.pr-number }}
         EVENT_PR_NUMBER: ${{ github.event.pull_request.number }}
         EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        EVENT_PR_AUTHOR: ${{ github.event.pull_request.user.login }}
       run: |
         PR_NUMBER="${INPUT_PR_NUMBER:-$EVENT_PR_NUMBER}"
         if [ -z "$PR_NUMBER" ]; then
@@ -71,8 +77,13 @@ runs:
           exit 1
         fi
         HEAD_SHA="${EVENT_HEAD_SHA}"
-        if [ -z "$HEAD_SHA" ]; then
-          HEAD_SHA=$(gh pr view "$PR_NUMBER" --json headRefOid --jq '.headRefOid')
+        BASE_SHA="${EVENT_BASE_SHA}"
+        PR_AUTHOR="${EVENT_PR_AUTHOR}"
+        if [ -z "$HEAD_SHA" ] || [ -z "$BASE_SHA" ] || [ -z "$PR_AUTHOR" ]; then
+          PR_META=$(gh pr view "$PR_NUMBER" --json headRefOid,baseRefOid,author)
+          HEAD_SHA="${HEAD_SHA:-$(printf '%s' "$PR_META" | jq -r '.headRefOid // empty')}"
+          BASE_SHA="${BASE_SHA:-$(printf '%s' "$PR_META" | jq -r '.baseRefOid // empty')}"
+          PR_AUTHOR="${PR_AUTHOR:-$(printf '%s' "$PR_META" | jq -r '.author.login // empty')}"
         fi
         if [ -z "$HEAD_SHA" ]; then
           echo "::error::Could not resolve HEAD SHA for PR #${PR_NUMBER}"
@@ -80,7 +91,13 @@ runs:
         fi
         echo "UG_PR_NUMBER=$PR_NUMBER" >> "$GITHUB_ENV"
         echo "UG_HEAD_SHA=$HEAD_SHA" >> "$GITHUB_ENV"
-        echo "Reviewing PR #${PR_NUMBER} at ${HEAD_SHA:0:7}"
+        if [ -n "$BASE_SHA" ]; then
+          echo "UG_BASE_SHA=$BASE_SHA" >> "$GITHUB_ENV"
+        fi
+        if [ -n "$PR_AUTHOR" ]; then
+          echo "UG_PR_AUTHOR=$PR_AUTHOR" >> "$GITHUB_ENV"
+        fi
+        echo "Reviewing PR #${PR_NUMBER} at ${HEAD_SHA:0:7} (base ${BASE_SHA:0:7})"
 
     # ── Checkout PR head ──────────────────────────────────────────
     - name: Checkout PR head
@@ -100,54 +117,55 @@ runs:
         severity: ${{ inputs.trivy-severity }}
         exit-code: '0'
         format: 'json'
-        output: 'trivy-results.json'
+        output: '/tmp/trivy-results.json'
 
     - name: Trivy results
       if: inputs.trivy == 'true'
       shell: bash
       env:
         BLOCK_ON: ${{ inputs.trivy-block-on }}
+        TRIVY_SEVERITY: ${{ inputs.trivy-severity }}
       run: |
-        if [ ! -f trivy-results.json ]; then
+        if [ ! -f /tmp/trivy-results.json ]; then
           echo "::warning::Trivy scan produced no output"
           echo "### 🛡️ Dependencies — scan failed (see workflow logs)" > /tmp/trivy-fragment.md
           exit 0
         fi
 
-        CRITICAL=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "CRITICAL")] | length' trivy-results.json)
-        HIGH=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "HIGH")] | length' trivy-results.json)
+        SEVS_JSON=$(printf '%s' "$TRIVY_SEVERITY" | jq -Rsc 'split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))')
+        CRITICAL=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "CRITICAL")] | length' /tmp/trivy-results.json)
+        HIGH=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "HIGH")] | length' /tmp/trivy-results.json)
+        TOTAL_MATCHED=$(jq --argjson sevs "$SEVS_JSON" '[.Results[]?.Vulnerabilities[]? | select(.Severity as $s | $sevs | index($s))] | length' /tmp/trivy-results.json)
+
+        TABLE=$(jq -r --argjson sevs "$SEVS_JSON" '
+          def sev_rank: {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "UNKNOWN": 4}[.] // 5;
+          [.Results[]?.Vulnerabilities[]? | select(.Severity as $s | $sevs | index($s))]
+          | sort_by(.Severity | sev_rank)
+          | .[]
+          | "| \(.Severity) | \(.PkgName) | \(.InstalledVersion) | \(.FixedVersion // "—") | \(.VulnerabilityID) |"
+        ' /tmp/trivy-results.json)
 
         # Step summary
         {
           echo "## Dependency Scan"
           echo ""
-          if [ "$CRITICAL" -eq 0 ] && [ "$HIGH" -eq 0 ]; then
-            echo "No HIGH or CRITICAL vulnerabilities found."
+          if [ "$TOTAL_MATCHED" -eq 0 ]; then
+            echo "No vulnerabilities found at configured severities (${TRIVY_SEVERITY})."
           else
             echo "| Severity | Package | Installed | Fixed | CVE |"
             echo "|----------|---------|-----------|-------|-----|"
-            jq -r '
-              [.Results[]?.Vulnerabilities[]? | select(.Severity == "CRITICAL" or .Severity == "HIGH")]
-              | sort_by(.Severity)
-              | .[]
-              | "| \(.Severity) | \(.PkgName) | \(.InstalledVersion) | \(.FixedVersion // "—") | \(.VulnerabilityID) |"
-            ' trivy-results.json
+            printf '%s\n' "$TABLE"
           fi
         } >> "$GITHUB_STEP_SUMMARY"
 
         # Review fragment for unified comment
-        if [ "$CRITICAL" -gt 0 ] || [ "$HIGH" -gt 0 ]; then
+        if [ "$TOTAL_MATCHED" -gt 0 ]; then
           {
-            echo "### 🛡️ Dependencies — ${CRITICAL} critical, ${HIGH} high"
+            echo "### 🛡️ Dependencies — ${CRITICAL} critical, ${HIGH} high (${TOTAL_MATCHED} total)"
             echo ""
             echo "| Severity | Package | Installed | Fixed | CVE |"
             echo "|----------|---------|-----------|-------|-----|"
-            jq -r '
-              [.Results[]?.Vulnerabilities[]? | select(.Severity == "CRITICAL" or .Severity == "HIGH")]
-              | sort_by(.Severity)
-              | .[]
-              | "| \(.Severity) | \(.PkgName) | \(.InstalledVersion) | \(.FixedVersion // "—") | \(.VulnerabilityID) |"
-            ' trivy-results.json
+            printf '%s\n' "$TABLE"
           } > /tmp/trivy-fragment.md
         else
           echo "### 🛡️ Dependencies — clean" > /tmp/trivy-fragment.md
@@ -165,7 +183,7 @@ runs:
           echo "::warning::Found $HIGH HIGH vulnerabilities"
         fi
 
-    # ── PR size + dependency diff ──────────────────────────────────
+    # ── PR stats + metadata + dependency diff ──────────────────────
     - name: PR stats
       shell: bash
       env:
@@ -173,8 +191,9 @@ runs:
         PR_NUMBER: ${{ env.UG_PR_NUMBER }}
         SIZE_THRESHOLD: ${{ inputs.size-warning }}
       run: |
-        # PR size
-        PR_JSON=$(gh pr view "$PR_NUMBER" --json additions,deletions,changedFiles 2>/dev/null || echo '{}')
+        PR_JSON=$(gh pr view "$PR_NUMBER" --json additions,deletions,changedFiles,title,body 2>/dev/null || echo '{}')
+        echo "$PR_JSON" | jq '{title: (.title // ""), body: (.body // "")}' > /tmp/pr-meta.json
+
         ADDITIONS=$(echo "$PR_JSON" | jq '.additions // 0')
         DELETIONS=$(echo "$PR_JSON" | jq '.deletions // 0')
         FILES=$(echo "$PR_JSON" | jq '.changedFiles // 0')
@@ -189,14 +208,19 @@ runs:
           echo "### 📏 Size — ${TOTAL} lines across ${FILES} files" > /tmp/size-fragment.md
         fi
 
-        # Dependency diff (lockfile changes)
-        LOCKFILES="package-lock.json yarn.lock pnpm-lock.yaml go.sum requirements.txt Pipfile.lock poetry.lock Gemfile.lock Cargo.lock"
+        # Fetch full PR diff once (reused by review step)
+        gh pr diff "$PR_NUMBER" > /tmp/pr-full.diff 2>/dev/null || true
+
+        # Dependency diff (root and nested lockfile changes — kept in sync with DEFAULT_EXCLUDE_PATHS)
+        LOCKFILES="package-lock.json yarn.lock pnpm-lock.yaml bun.lock bun.lockb go.sum requirements.txt Pipfile.lock poetry.lock uv.lock Gemfile.lock Cargo.lock flake.lock manifest.lock"
         CHANGED_LOCKS=""
-        DIFF_TEXT=$(gh pr diff "$PR_NUMBER" 2>/dev/null || true)
 
         for lockfile in $LOCKFILES; do
-          if echo "$DIFF_TEXT" | grep -q "^diff --git a/$lockfile b/$lockfile"; then
-            CHANGED_LOCKS="$CHANGED_LOCKS $lockfile"
+          MATCHES=$(grep -E "^diff --git a/(.*/)?${lockfile} b/(.*/)?${lockfile}$" /tmp/pr-full.diff | sed -E 's|^diff --git a/[^ ]+ b/||' || true)
+          if [ -n "$MATCHES" ]; then
+            while IFS= read -r m; do
+              [ -n "$m" ] && CHANGED_LOCKS="${CHANGED_LOCKS}${m}"$'\n'
+            done <<< "$MATCHES"
           fi
         done
 
@@ -204,16 +228,17 @@ runs:
           {
             echo "### 📦 Dependencies Changed"
             echo ""
-            for lockfile in $CHANGED_LOCKS; do
-              echo "**${lockfile}:**"
-              # Extract added/removed packages from diff
-              ADDED=$(echo "$DIFF_TEXT" | sed -n "/^diff --git a\/${lockfile//\//\\/}/,/^diff --git/p" | grep '^+' | grep -v '^+++' || true)
-              REMOVED=$(echo "$DIFF_TEXT" | sed -n "/^diff --git a\/${lockfile//\//\\/}/,/^diff --git/p" | grep '^-' | grep -v '^---' || true)
-              ADD_COUNT=$(echo "$ADDED" | grep -c '.' || true)
-              REM_COUNT=$(echo "$REMOVED" | grep -c '.' || true)
+            while IFS= read -r lockpath; do
+              [ -z "$lockpath" ] && continue
+              echo "**${lockpath}:**"
+              ESCAPED="${lockpath//\//\\/}"
+              ADDED=$(sed -n "/^diff --git a\/${ESCAPED} b\/${ESCAPED}$/,/^diff --git /p" /tmp/pr-full.diff | grep '^+' | grep -v '^+++' || true)
+              REMOVED=$(sed -n "/^diff --git a\/${ESCAPED} b\/${ESCAPED}$/,/^diff --git /p" /tmp/pr-full.diff | grep '^-' | grep -v '^---' || true)
+              ADD_COUNT=$(printf '%s\n' "$ADDED" | grep -c '.' || true)
+              REM_COUNT=$(printf '%s\n' "$REMOVED" | grep -c '.' || true)
               echo "  +${ADD_COUNT} / -${REM_COUNT} lines"
               echo ""
-            done
+            done <<< "$CHANGED_LOCKS"
           } > /tmp/deps-fragment.md
         fi
 
@@ -224,15 +249,32 @@ runs:
         GH_TOKEN: ${{ github.token }}
         PR_NUMBER: ${{ env.UG_PR_NUMBER }}
         CURRENT_SHA: ${{ env.UG_HEAD_SHA }}
+        EVENT_NAME: ${{ github.event_name }}
       run: |
-        LAST_SHA=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews" \
-          --jq '[.[] | select(.user.login == "github-actions[bot]")] | sort_by(.submitted_at) | last | .commit_id // empty' 2>/dev/null || true)
+        # Manual workflow_dispatch always runs a fresh full review
+        if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+          echo "Manual workflow_dispatch — running full review"
+          echo "INCREMENTAL=false" >> "$GITHUB_ENV"
+          exit 0
+        fi
+
+        # Find prior Uncut Gemini reviews (ignore other bots and failed runs for LAST_SHA)
+        REVIEWS_JSON=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews" 2>/dev/null || echo '[]')
+        UG_REVIEW_IDS=$(printf '%s' "$REVIEWS_JSON" | jq -c '
+          [add // [] | .[] | select(.user.login == "github-actions[bot]" and ((.body // "") | contains("## Uncut Gemini"))) | .id]
+        ' 2>/dev/null || echo '[]')
+        echo "UG_REVIEW_IDS=$UG_REVIEW_IDS" >> "$GITHUB_ENV"
+
+        LAST_SHA=$(printf '%s' "$REVIEWS_JSON" | jq -r '
+          [add // [] | .[] | select(.user.login == "github-actions[bot]" and ((.body // "") | contains("## Uncut Gemini")) and ((.body // "") | contains("### 🔍 Code Review — failed") | not))]
+          | sort_by(.submitted_at) | last | .commit_id // empty
+        ' 2>/dev/null || true)
 
         if [ -n "$LAST_SHA" ] && [ "$LAST_SHA" = "$CURRENT_SHA" ]; then
           echo "Already reviewed at $CURRENT_SHA — skipping"
           echo "SKIP_REVIEW=true" >> "$GITHUB_ENV"
         elif [ -n "$LAST_SHA" ]; then
-          echo "Incremental review: $LAST_SHA → $CURRENT_SHA"
+          echo "Incremental review candidate: $LAST_SHA → $CURRENT_SHA"
           echo "INCREMENTAL=true" >> "$GITHUB_ENV"
           echo "LAST_REVIEWED_SHA=$LAST_SHA" >> "$GITHUB_ENV"
         else
@@ -246,19 +288,50 @@ runs:
       env:
         GH_TOKEN: ${{ github.token }}
         PR_NUMBER: ${{ env.UG_PR_NUMBER }}
+        UG_REVIEW_IDS: ${{ env.UG_REVIEW_IDS }}
+        UG_PR_AUTHOR: ${{ env.UG_PR_AUTHOR }}
       run: |
-        if [ "$INCREMENTAL" = "true" ]; then
-          CURRENT_SHA="${{ env.UG_HEAD_SHA }}"
-          gh api "repos/$GITHUB_REPOSITORY/compare/${LAST_REVIEWED_SHA}...${CURRENT_SHA}" \
-            --jq '.files[] | "diff --git a/\(.filename) b/\(.filename)\n\(.patch // "")"' \
-            > /tmp/pr.diff 2>/dev/null || true
-          # Full PR diff for validating comment positions — GitHub's review
-          # API resolves lines against the PR diff, not the compare diff
+        if [ ! -s /tmp/pr-full.diff ]; then
           gh pr diff "$PR_NUMBER" > /tmp/pr-full.diff 2>/dev/null || true
         fi
 
+        if [ "$INCREMENTAL" = "true" ]; then
+          CURRENT_SHA="${{ env.UG_HEAD_SHA }}"
+          COMPARE_JSON=$(gh api "repos/$GITHUB_REPOSITORY/compare/${LAST_REVIEWED_SHA}...${CURRENT_SHA}" 2>/dev/null || true)
+          COMPARE_STATUS=$(printf '%s' "$COMPARE_JSON" | jq -r '.status // empty' 2>/dev/null || true)
+
+          if [ "$COMPARE_STATUS" = "ahead" ]; then
+            printf '%s' "$COMPARE_JSON" | jq -r '.files[] | select(.patch != null) | "diff --git a/\(.filename) b/\(.filename)\n\(.patch)"' \
+              > /tmp/pr.diff 2>/dev/null || true
+            # Fetch prior Uncut Gemini inline comments (by review ID) and trusted
+            # replies (OWNER/MEMBER/COLLABORATOR or PR author)
+            REVIEW_IDS_JSON="${UG_REVIEW_IDS:-[]}"
+            gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/comments" 2>/dev/null \
+              | jq --argjson rids "$REVIEW_IDS_JSON" --arg pr_author "$UG_PR_AUTHOR" '
+                (add // []) as $all
+                | ($all | map(select(.in_reply_to_id == null and (.pull_request_review_id as $rid | $rids | index($rid))) | .id)) as $ug_roots
+                | $all | map(select(
+                    (.id as $id | $ug_roots | index($id))
+                    or (
+                      ((.in_reply_to_id // -1) as $parent | $ug_roots | index($parent))
+                      and (
+                        (.author_association == "OWNER")
+                        or (.author_association == "MEMBER")
+                        or (.author_association == "COLLABORATOR")
+                        or ($pr_author != "" and .user.login == $pr_author)
+                      )
+                    )
+                  ))
+                | map({path, line, original_line, user: {login: .user.login}, body})
+              ' > /tmp/pr-prior-comments.json 2>/dev/null || true
+          else
+            echo "Branch history changed (compare status: ${COMPARE_STATUS:-unknown}) — falling back to full PR diff"
+            echo "INCREMENTAL=false" >> "$GITHUB_ENV"
+          fi
+        fi
+
         if [ ! -s /tmp/pr.diff ]; then
-          gh pr diff "$PR_NUMBER" > /tmp/pr.diff
+          cp /tmp/pr-full.diff /tmp/pr.diff 2>/dev/null || true
           echo "INCREMENTAL=false" >> "$GITHUB_ENV"
         fi
 
@@ -272,16 +345,27 @@ runs:
       shell: bash
       continue-on-error: true
       env:
+        GH_TOKEN: ${{ github.token }}
         GOOGLE_API_KEY: ${{ inputs.google-api-key }}
         GEMINI_MODEL: ${{ inputs.model }}
+        THINKING_LEVEL: ${{ inputs.thinking-level }}
         MIN_SEVERITY: ${{ inputs.min-severity }}
         GUIDELINES_FILE: ${{ inputs.guidelines-file }}
         EXTRA_INSTRUCTIONS: ${{ inputs.extra-instructions }}
         EXCLUDE_PATHS: ${{ inputs.exclude-paths }}
         CUSTOM_PROMPT: ${{ inputs.custom-prompt }}
+        UG_BASE_SHA: ${{ env.UG_BASE_SHA }}
       run: |
-        if [ -f "$GUIDELINES_FILE" ]; then
-          export REVIEW_GUIDELINES="$(cat "$GUIDELINES_FILE")"
+        # Fetch the trusted base commit so conventions and platform docs are read
+        # from the base branch rather than untrusted PR head files
+        if [ -n "$UG_BASE_SHA" ]; then
+          if git cat-file -e "${UG_BASE_SHA}^{commit}" 2>/dev/null || \
+             git fetch --no-tags --depth=1 "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$UG_BASE_SHA" 2>/dev/null; then
+            export TRUSTED_BASE_REF="$UG_BASE_SHA"
+          else
+            echo "::warning::Could not fetch base commit ${UG_BASE_SHA:0:7}; skipping untrusted convention/platform doc auto-discovery"
+            export SKIP_UNTRUSTED_AUTO_DISCOVERY="true"
+          fi
         fi
         python3 ${{ github.action_path }}/review.py
 
@@ -296,9 +380,16 @@ runs:
           cat /tmp/review-summary.md >> "$GITHUB_STEP_SUMMARY"
         fi
         if [ -f /tmp/review-payload.json ]; then
-          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews" \
+          if ! gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews" \
             --method POST \
-            --input /tmp/review-payload.json
+            --input /tmp/review-payload.json; then
+            echo "::warning::Failed to post review with inline comments — retrying summary without inline comments"
+            jq 'del(.commit_id) | .comments = [] | .body = (.body + "\n\n*(Note: inline comments could not be attached by GitHub API; check workflow logs for details.)*")' \
+              /tmp/review-payload.json > /tmp/review-payload-fallback.json
+            gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews" \
+              --method POST \
+              --input /tmp/review-payload-fallback.json
+          fi
         fi
 
     # ── Fail job if Trivy blocked merge ────────────────────────────

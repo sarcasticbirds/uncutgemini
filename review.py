@@ -1,7 +1,9 @@
-import datetime, fnmatch, hashlib, json, os, random, re, socket, sys, time, urllib.request, urllib.error
+import datetime, fnmatch, hashlib, json, os, random, re, socket, subprocess, sys, time, urllib.request, urllib.error
 
 SEVERITY_RANK = {"HIGH": 0, "MEDIUM": 1, "NIT": 2}
 SEVERITY_ICON = {"HIGH": "🔴", "MEDIUM": "🟡", "NIT": "🔵"}
+
+DEFAULT_MODEL = "gemini-4-neon"
 
 DEFAULT_EXCLUDE_PATHS = [
     "docs/*",
@@ -9,20 +11,62 @@ DEFAULT_EXCLUDE_PATHS = [
     "package-lock.json",
     "yarn.lock",
     "pnpm-lock.yaml",
+    "bun.lock",
+    "bun.lockb",
     "go.sum",
     "Cargo.lock",
     "poetry.lock",
     "Pipfile.lock",
+    "uv.lock",
     "Gemfile.lock",
+    "flake.lock",
+    "manifest.lock",
+    "*.min.js",
+    "*.min.css",
+    "*.snap",
 ]
 
-# Above this many diff lines, Gemini 3.x models get thinkingLevel "high" —
-# flash-tier models miss real issues at "medium" on multi-thousand-line reviews.
+# Above this many diff lines, Gemini 3.x/4.x models escalate thinkingLevel to "high".
 THINKING_HIGH_DIFF_LINES = 1500
+VALID_THINKING_LEVELS = {"minimal", "low", "medium", "high", "xhigh"}
 
-# Thinking models routinely exceed the 120s that sufficed for gemini-2.5;
-# high thinking on a large diff needs several minutes.
+# Thinking models on large diffs routinely need several minutes.
 GEMINI_TIMEOUT_SECONDS = 300
+RETRYABLE_HTTP_CODES = {429, 500, 502, 503, 504}
+RETRY_BACKOFF_SECONDS = (15, 45)
+
+MAX_FILE_CONTEXT_CHARS = 60000
+MAX_FULL_FILE_LINES = 300
+FILE_CONTEXT_WINDOW_LINES = 60
+MAX_PR_BODY_CHARS = 3000
+MAX_CONVENTIONS_CHARS = 20000
+MAX_PLATFORM_DOCS_CHARS = 15000
+MAX_PRIOR_COMMENTS_CHARS = 8000
+
+REVIEW_RESPONSE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "verdict": {"type": "string", "enum": ["clean", "findings"]},
+        "summary": {"type": "string"},
+        "findings": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "severity": {"type": "string", "enum": ["HIGH", "MEDIUM", "NIT"]},
+                    "title": {"type": "string"},
+                    "file": {"type": "string"},
+                    "line": {"type": "integer"},
+                    "start_line": {"type": ["integer", "null"]},
+                    "description": {"type": "string"},
+                    "suggested_fix": {"type": ["string", "null"]},
+                },
+                "required": ["severity", "title", "file", "line", "description", "suggested_fix"],
+            },
+        },
+    },
+    "required": ["verdict", "summary", "findings"],
+}
 
 CLEAN_GIFS = [
     # Uncut Gems
@@ -301,6 +345,237 @@ def read_fragments():
     return sections
 
 
+def read_pr_meta(path="/tmp/pr-meta.json"):
+    try:
+        with open(path) as f:
+            meta = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return "", ""
+    title = (meta.get("title") or "").strip()
+    body = (meta.get("body") or "").strip()
+    if len(body) > MAX_PR_BODY_CHARS:
+        body = body[:MAX_PR_BODY_CHARS].rstrip() + "\n... (truncated)"
+    return title, body
+
+
+def read_prior_comments(path="/tmp/pr-prior-comments.json", max_chars=MAX_PRIOR_COMMENTS_CHARS):
+    """Format prior Uncut Gemini inline comments and author replies for incremental reviews."""
+    try:
+        with open(path) as f:
+            comments = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return ""
+    if not isinstance(comments, list) or not comments:
+        return ""
+
+    lines = []
+    used = 0
+    for c in comments:
+        file_path = c.get("path") or ""
+        line_num = c.get("line") or c.get("original_line") or "?"
+        user = (c.get("user") or {}).get("login") or "unknown"
+        body = (c.get("body") or "").strip()
+        if not body:
+            continue
+        if len(body) > 400:
+            body = body[:400].rstrip() + "..."
+        entry = f"- [{file_path}:{line_num}] @{user}: {body}"
+        if used + len(entry) > max_chars:
+            lines.append("... (remaining prior comments omitted)")
+            break
+        lines.append(entry)
+        used += len(entry) + 1
+    return "\n".join(lines)
+
+
+PLATFORM_DOC_KEYWORDS = ("arch", "auth", "rbac", "security", "flag", "rollout", "permission")
+PLATFORM_DOC_PRIORITY = (
+    "ARCHITECTURE.md",
+    "AUTH.md",
+    "SECURITY.md",
+    "RBAC.md",
+    "FEATURE_FLAGS.md",
+    "docs/ARCHITECTURE.md",
+    "docs/AUTH.md",
+    "docs/SECURITY.md",
+    "docs/RBAC.md",
+    "docs/FEATURE_FLAGS.md",
+)
+
+
+def _git_list_files(root_dir, base_ref):
+    try:
+        proc = subprocess.run(
+            ["git", "ls-tree", "-r", "--name-only", base_ref],
+            cwd=root_dir,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    except (subprocess.SubprocessError, OSError):
+        return None
+
+
+def _git_read_file(root_dir, base_ref, rel_path):
+    try:
+        proc = subprocess.run(
+            ["git", "show", f"{base_ref}:{rel_path}"],
+            cwd=root_dir,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return proc.stdout
+    except (subprocess.SubprocessError, OSError, UnicodeDecodeError):
+        return None
+
+
+def _read_capped_files(root_dir, rel_paths, max_chars, base_ref=None):
+    sections = []
+    used = 0
+    seen = set()
+    for rel in rel_paths:
+        norm = os.path.normpath(rel).replace(os.sep, "/")
+        if norm in seen:
+            continue
+        seen.add(norm)
+        if base_ref:
+            raw = _git_read_file(root_dir, base_ref, norm)
+            if raw is None:
+                continue
+            content = raw.strip()
+        else:
+            full = _safe_resolve_file(root_dir, rel)
+            if not full:
+                continue
+            try:
+                with open(full, encoding="utf-8") as f:
+                    content = f.read().strip()
+            except (OSError, UnicodeDecodeError):
+                continue
+        if not content:
+            continue
+        block = f"### {norm}\n{content}"
+        if used + len(block) > max_chars:
+            remaining = max_chars - used
+            if remaining > 200:
+                sections.append(block[:remaining].rstrip() + "\n... (truncated)")
+            break
+        sections.append(block)
+        used += len(block) + 2
+    return "\n\n".join(sections)
+
+
+def load_conventions(
+    root_dir=".",
+    guidelines_file=".github/review-guidelines.md",
+    extra_guidelines="",
+    max_chars=MAX_CONVENTIONS_CHARS,
+    base_ref=None,
+):
+    """Auto-discover repo conventions from trusted base_ref (or root_dir if unset)."""
+    parts = []
+    used = 0
+    if extra_guidelines and extra_guidelines.strip():
+        text = extra_guidelines.strip()
+        parts.append(text)
+        used += len(text) + 2
+
+    candidates = []
+    if guidelines_file and not (extra_guidelines and extra_guidelines.strip()):
+        candidates.append(guidelines_file)
+    candidates.extend(["AGENTS.md", "CLAUDE.md", "GEMINI.md"])
+
+    if base_ref:
+        repo_files = _git_list_files(root_dir, base_ref) or []
+        for rel in sorted(repo_files):
+            if not rel.endswith(".md"):
+                continue
+            if rel.startswith(".agents/rules/") and rel.count("/") == 2:
+                candidates.append(rel)
+            elif "conventions" in rel.split("/")[:-1]:
+                candidates.append(rel)
+    else:
+        root_abs = os.path.abspath(root_dir)
+        rules_dir = os.path.join(root_abs, ".agents", "rules")
+        if os.path.isdir(rules_dir):
+            for name in sorted(os.listdir(rules_dir)):
+                if name.endswith(".md"):
+                    candidates.append(os.path.join(".agents", "rules", name))
+
+        for dirpath, dirnames, filenames in os.walk(root_abs):
+            dirnames[:] = [
+                d for d in sorted(dirnames)
+                if d not in {".git", "node_modules", ".venv", "vendor", "dist", "build", "__pycache__", ".flox"}
+            ]
+            rel_dir = os.path.relpath(dirpath, root_abs)
+            if "conventions" in rel_dir.split(os.sep):
+                for name in sorted(filenames):
+                    if name.endswith(".md"):
+                        candidates.append(os.path.join(rel_dir, name))
+
+    remaining = max_chars - used
+    if remaining > 200:
+        discovered = _read_capped_files(root_dir, candidates, remaining, base_ref=base_ref)
+        if discovered:
+            parts.append(discovered)
+    return "\n\n".join(parts)
+
+
+def _is_platform_doc_path(rel_path):
+    norm = rel_path.replace(os.sep, "/")
+    if not norm.lower().endswith(".md"):
+        return False
+    parts = norm.split("/")
+    # Root-level docs or files under docs/
+    if len(parts) > 1 and parts[0].lower() != "docs":
+        return False
+    name = parts[-1].lower()
+    return any(kw in name for kw in PLATFORM_DOC_KEYWORDS)
+
+
+def load_platform_primitives(root_dir=".", max_chars=MAX_PLATFORM_DOCS_CHARS, base_ref=None):
+    """Discover architecture, auth, security, and rollout docs from trusted base_ref (or root_dir)."""
+    discovered = []
+    if base_ref:
+        repo_files = _git_list_files(root_dir, base_ref) or []
+        for rel in sorted(repo_files):
+            if _is_platform_doc_path(rel):
+                discovered.append(rel)
+    else:
+        root_abs = os.path.abspath(root_dir)
+        try:
+            for name in sorted(os.listdir(root_abs)):
+                if _is_platform_doc_path(name) and os.path.isfile(os.path.join(root_abs, name)):
+                    discovered.append(name)
+        except OSError:
+            pass
+        docs_dir = os.path.join(root_abs, "docs")
+        if os.path.isdir(docs_dir):
+            for dirpath, dirnames, filenames in os.walk(docs_dir):
+                dirnames[:] = sorted(dirnames)
+                for name in sorted(filenames):
+                    rel = os.path.relpath(os.path.join(dirpath, name), root_abs).replace(os.sep, "/")
+                    if _is_platform_doc_path(rel):
+                        discovered.append(rel)
+
+    # Order well-known priority docs first, then remaining keyword matches
+    priority_lower = {p.lower(): i for i, p in enumerate(PLATFORM_DOC_PRIORITY)}
+    discovered.sort(key=lambda p: (priority_lower.get(p.lower(), len(PLATFORM_DOC_PRIORITY)), p.lower()))
+    return _read_capped_files(root_dir, discovered, max_chars, base_ref=base_ref)
+
+
+def _extract_b_path(header_line):
+    line = header_line.rstrip("\r\n")
+    # Handle quoted paths (e.g. diff --git "a/foo bar.py" "b/foo bar.py")
+    quoted = re.search(r'"b/(.+)"$', line)
+    if quoted:
+        return quoted.group(1)
+    match = re.search(r" b/(.+)$", line)
+    return match.group(1) if match else ""
+
+
 def filter_diff(diff_text, exclude_patterns):
     if not exclude_patterns:
         return diff_text
@@ -308,8 +583,7 @@ def filter_diff(diff_text, exclude_patterns):
     keep = True
     for line in diff_text.splitlines(keepends=True):
         if line.startswith("diff --git"):
-            match = re.search(r" b/(.+)$", line.rstrip("\n"))
-            path = match.group(1) if match else ""
+            path = _extract_b_path(line)
             base = path.rsplit("/", 1)[-1]
             keep = not any(
                 fnmatch.fnmatch(path, pat) or fnmatch.fnmatch(base, pat)
@@ -325,10 +599,13 @@ def parse_diff_ranges(diff_text):
     current_file = None
     for line in diff_text.splitlines():
         if line.startswith("diff --git"):
-            match = re.search(r" b/(.+)$", line)
-            if match:
-                current_file = match.group(1)
+            path = _extract_b_path(line)
+            if path:
+                current_file = path
                 ranges.setdefault(current_file, [])
+        elif line.startswith("+++ b/"):
+            current_file = line[6:].strip().strip('"')
+            ranges.setdefault(current_file, [])
         elif line.startswith("@@") and current_file:
             hunk = re.search(r"\+(\d+)(?:,(\d+))?", line)
             if hunk:
@@ -339,9 +616,139 @@ def parse_diff_ranges(diff_text):
     return ranges
 
 
-def validate_findings(findings, valid_ranges):
+def annotate_diff(diff_text):
+    """Prefix each new-file diff line with its exact 1-based line number."""
+    out = []
+    new_line = None
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git"):
+            new_line = None
+            out.append(line)
+        elif line.startswith("@@"):
+            hunk = re.search(r"\+(\d+)(?:,(\d+))?", line)
+            new_line = int(hunk.group(1)) if hunk else None
+            out.append(line)
+        elif new_line is None:
+            out.append(line)
+        elif line.startswith("-"):
+            out.append(f"      | {line}")
+        elif line.startswith("\\"):
+            out.append(line)
+        else:
+            out.append(f"{new_line:5d} | {line}")
+            new_line += 1
+    return "\n".join(out)
+
+
+def _safe_resolve_file(root_dir, rel_path):
+    root_real = os.path.realpath(root_dir)
+    target = os.path.realpath(os.path.join(root_real, rel_path))
+    if not (target == root_real or target.startswith(root_real + os.sep)):
+        return None
+    if not os.path.isfile(target):
+        return None
+    return target
+
+
+def collect_file_context(
+    valid_ranges,
+    root_dir=".",
+    max_total_chars=MAX_FILE_CONTEXT_CHARS,
+    max_full_file_lines=MAX_FULL_FILE_LINES,
+    window_lines=FILE_CONTEXT_WINDOW_LINES,
+):
+    """Read surrounding code from checked-out files so Gemini can verify symbols and guards."""
+    if not root_dir or not valid_ranges:
+        return ""
+
+    blocks = []
+    used_chars = 0
+
+    for rel_path, ranges in valid_ranges.items():
+        if not ranges:
+            continue
+        full_path = _safe_resolve_file(root_dir, rel_path)
+        if not full_path:
+            continue
+        try:
+            with open(full_path, encoding="utf-8") as f:
+                lines = f.read().splitlines()
+        except (OSError, UnicodeDecodeError):
+            continue
+
+        total_lines = len(lines)
+        if total_lines == 0:
+            continue
+
+        if total_lines <= max_full_file_lines:
+            windows = [(1, total_lines)]
+        else:
+            raw_windows = [
+                (max(1, s - window_lines), min(total_lines, e + window_lines))
+                for s, e in sorted(ranges)
+            ]
+            windows = []
+            for s, e in raw_windows:
+                if windows and s <= windows[-1][1] + 1:
+                    windows[-1] = (windows[-1][0], max(windows[-1][1], e))
+                else:
+                    windows.append((s, e))
+
+        rendered = [f"=== {rel_path} ({total_lines} lines) ==="]
+        for idx, (ws, we) in enumerate(windows):
+            if idx > 0:
+                rendered.append("      | ... (omitted lines) ...")
+            for ln in range(ws, we + 1):
+                rendered.append(f"{ln:5d} | {lines[ln - 1]}")
+
+        block = "\n".join(rendered)
+        if used_chars + len(block) > max_total_chars:
+            if not blocks:
+                blocks.append(block[:max_total_chars].rstrip() + "\n... (truncated)")
+            else:
+                blocks.append("... (remaining files omitted for context budget)")
+            break
+        blocks.append(block)
+        used_chars += len(block) + 2
+
+    return "\n\n".join(blocks)
+
+
+def _normalize_fix(fix):
+    text = fix.strip("\r\n")
+    fence_match = re.match(r"^[ \t]*```[^\r\n]*\r?\n(.*)\r?\n[ \t]*```[ \t]*$", text, re.DOTALL)
+    if fence_match:
+        return fence_match.group(1)
+    inline_match = re.match(r"^[ \t]*```[^\r\n]*\r?\n?([^\r\n]*?)\r?\n?```[ \t]*$", text)
+    if inline_match:
+        return inline_match.group(1)
+    return text
+
+
+def _is_noop_fix(root_dir, rel_path, start_line, line, fix):
+    if not root_dir or not fix:
+        return False
+    full_path = _safe_resolve_file(root_dir, rel_path)
+    if not full_path:
+        return False
+    try:
+        with open(full_path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return False
+    s = start_line if isinstance(start_line, int) and start_line < line else line
+    if s < 1 or line > len(lines):
+        return False
+    existing = "\n".join(lines[s - 1:line])
+    return _normalize_fix(fix) == existing
+
+
+def validate_findings(findings, valid_ranges, root_dir=None):
     validated = []
-    for f in findings:
+    seen_by_loc = {}
+
+    for raw in findings:
+        f = dict(raw)
         path = f.get("file", "")
         line = f.get("line")
         if not path or not isinstance(line, int):
@@ -355,29 +762,49 @@ def validate_findings(findings, valid_ranges):
         if not in_range:
             print(f"::warning::Dropping finding with line {line} outside diff ranges for {path}")
             continue
+
         start_line = f.get("start_line")
         if isinstance(start_line, int):
-            if start_line > line:
+            if start_line == line:
                 f["start_line"] = None
-            elif not any(s <= start_line <= e and s <= line <= e for s, e in file_ranges):
+            elif start_line > line or not any(s <= start_line <= e and s <= line <= e for s, e in file_ranges):
+                # Clearing start_line invalidates any multi-line suggested_fix
                 f["start_line"] = None
+                f["suggested_fix"] = None
+
+        if f.get("suggested_fix") and _is_noop_fix(root_dir, path, f.get("start_line"), line, f["suggested_fix"]):
+            f["suggested_fix"] = None
+
+        loc = (path, line)
+        rank = SEVERITY_RANK.get(f.get("severity", "NIT"), 3)
+        if loc in seen_by_loc:
+            prev_idx, prev_rank = seen_by_loc[loc]
+            if rank < prev_rank:
+                validated[prev_idx] = f
+                seen_by_loc[loc] = (prev_idx, rank)
+            continue
+
+        seen_by_loc[loc] = (len(validated), rank)
         validated.append(f)
+
     return validated
 
 
 def format_comment_body(finding):
     sev = finding.get("severity", "NIT")
     icon = SEVERITY_ICON.get(sev, "⚪")
-    body = f"**{icon} {sev}**\n\n{finding['description']}"
+    title = (finding.get("title") or "").strip()
+    header = f"### {icon} {sev}: {title}" if title else f"**{icon} {sev}**"
+    body = f"{header}\n\n{finding['description']}"
     fix = finding.get("suggested_fix")
     if fix:
-        fix = re.sub(r"^```\w*\s*", "", fix.strip())
-        fix = re.sub(r"\s*```$", "", fix)
-        body += f"\n\n```suggestion\n{fix}\n```"
+        fix = _normalize_fix(fix)
+        if fix:
+            body += f"\n\n```suggestion\n{fix}\n```"
     return body
 
 
-def build_failure_payload(reason, is_incremental, sha, fragments, diff=""):
+def build_failure_payload(reason, is_incremental, sha, fragments, diff="", commit_id=""):
     body_parts = ["## Uncut Gemini", ""]
 
     if is_incremental:
@@ -395,11 +822,14 @@ def build_failure_payload(reason, is_incremental, sha, fragments, diff=""):
     body_parts.append("See the workflow logs for details. Trivy and PR-stats results above are unaffected.")
     body_parts.append(get_sign_off("failed", diff))
 
-    return {
+    payload = {
         "event": "COMMENT",
         "body": "\n".join(body_parts),
-        "comments": []
+        "comments": [],
     }
+    if commit_id:
+        payload["commit_id"] = commit_id
+    return payload
 
 
 def write_payload(payload):
@@ -409,13 +839,13 @@ def write_payload(payload):
         f.write(payload["body"])
 
 
-def fail_with_payload(reason, is_incremental, sha, fragments, diff=""):
+def fail_with_payload(reason, is_incremental, sha, fragments, diff="", commit_id=""):
     print(f"::warning::{reason}")
-    write_payload(build_failure_payload(reason, is_incremental, sha, fragments, diff))
+    write_payload(build_failure_payload(reason, is_incremental, sha, fragments, diff, commit_id))
     sys.exit(0)
 
 
-def build_review_payload(findings, summary, is_incremental, sha, fragments, diff=""):
+def build_review_payload(findings, summary, is_incremental, sha, fragments, diff="", commit_id=""):
     body_parts = ["## Uncut Gemini", ""]
 
     if is_incremental:
@@ -431,11 +861,14 @@ def build_review_payload(findings, summary, is_incremental, sha, fragments, diff
         body_parts.append("")
         body_parts.append(summary)
         body_parts.append(get_sign_off("clean", diff))
-        return {
+        payload = {
             "event": "COMMENT",
             "body": "\n".join(body_parts),
-            "comments": []
+            "comments": [],
         }
+        if commit_id:
+            payload["commit_id"] = commit_id
+        return payload
 
     high = sum(1 for f in findings if f.get("severity") == "HIGH")
     med = sum(1 for f in findings if f.get("severity") == "MEDIUM")
@@ -460,7 +893,7 @@ def build_review_payload(findings, summary, is_incremental, sha, fragments, diff
             "path": f["file"],
             "line": f["line"],
             "side": "RIGHT",
-            "body": format_comment_body(f)
+            "body": format_comment_body(f),
         }
         start_line = f.get("start_line")
         if isinstance(start_line, int) and start_line < f["line"]:
@@ -468,11 +901,14 @@ def build_review_payload(findings, summary, is_incremental, sha, fragments, diff
             comment["start_side"] = "RIGHT"
         comments.append(comment)
 
-    return {
+    payload = {
         "event": "COMMENT",
         "body": "\n".join(body_parts),
-        "comments": comments
+        "comments": comments,
     }
+    if commit_id:
+        payload["commit_id"] = commit_id
+    return payload
 
 
 SCHEMA_INSTRUCTIONS = """Response schema:
@@ -482,65 +918,217 @@ SCHEMA_INSTRUCTIONS = """Response schema:
   "findings": [
     {
       "severity": "HIGH | MEDIUM | NIT",
+      "title": "short 3-8 word title",
       "file": "relative/path",
       "line": 42,
       "start_line": 38,
-      "description": "what and why",
+      "description": "concrete explanation citing the exact code path or failure mode",
       "suggested_fix": "the corrected replacement code or null"
     }
   ]
 }
 
 Line number rules:
-- "line" is REQUIRED — the line number in the NEW version of the file
-- Count from diff hunk headers: @@ -old,count +new_start,count @@
-- Lines prefixed with "+" or " " (space) are in the new file — count those from new_start
-- Lines prefixed with "-" are old-file only — do not count them
-- For multi-line findings, set "start_line" to the first line and "line" to the last line
-- Omit "start_line" for single-line findings
+- "line" is REQUIRED — the exact 1-based line number in the NEW version of the file
+- Each new-file line in <diff> is prefixed with its line number (e.g. "   42 | +code"); use that number directly
+- Deleted lines have no line number ("      | -old") — do not target them
+- For multi-line findings, set "start_line" to the first line and "line" to the last line (both in the same hunk)
+- Omit "start_line" (or set to null) for single-line findings
 
 Suggested fix rules:
-- "suggested_fix" is the corrected code that REPLACES lines from start_line to line
-- Provide raw code only — no markdown fences, no surrounding context
-- Must be syntactically complete for the replaced range
+- "suggested_fix" is the corrected code that REPLACES lines from start_line to line (inclusive)
+- Provide raw code only — no markdown fences, no line number prefixes, no surrounding context lines
+- Must be syntactically complete for the replaced range and actually differ from the current code
 - Set to null if no concrete fix exists or if the fix spans multiple locations"""
 
 
-def build_prompt(diff, guidelines, extra_instructions="", incremental=False,
-                 last_reviewed_sha="", full_diff=""):
-    today = datetime.date.today().isoformat()
+def _has_sql_migrations(changed_files):
+    for path in changed_files:
+        lower = path.lower()
+        if lower.endswith(".sql") or "migrations/" in lower:
+            return True
+    return False
+
+
+def _detect_dbmate(diff_text, root_dir=None, base_ref=None):
+    """Detect whether the repo or diff uses dbmate (-- migrate:up markers)."""
+    if "-- migrate:up" in diff_text:
+        return True
+    if base_ref and root_dir:
+        repo_files = _git_list_files(root_dir, base_ref) or []
+        for rel in repo_files:
+            if rel.startswith("db/migrations/") and rel.endswith(".sql"):
+                content = _git_read_file(root_dir, base_ref, rel)
+                if content and "-- migrate:up" in content:
+                    return True
+                break
+    elif root_dir:
+        mig_dir = os.path.join(os.path.realpath(root_dir), "db", "migrations")
+        if os.path.isdir(mig_dir):
+            for name in sorted(os.listdir(mig_dir)):
+                if name.endswith(".sql"):
+                    full = _safe_resolve_file(root_dir, os.path.join("db", "migrations", name))
+                    if full:
+                        try:
+                            with open(full, encoding="utf-8") as f:
+                                if "-- migrate:up" in f.read(4096):
+                                    return True
+                        except (OSError, UnicodeDecodeError):
+                            pass
+                    break
+    return False
+
+
+def build_lenses_section(include_migrations=False, uses_dbmate=False, has_conventions=True):
+    items = [
+        "Security: command/shell/SQL/template injection, secrets/tokens in code or config, "
+        "missing validation at trust boundaries, overly permissive CORS/IAM/permissions, weak crypto, "
+        "missing authentication/authorization/tenant isolation.",
+        "Stability & Correctness: real bugs or logic errors, swallowed errors or silent fallbacks, "
+        "race conditions or shared mutable state, breaking API/schema/wire contracts, resource leaks, "
+        "missing rollback or deployment safety.",
+    ]
+    if include_migrations:
+        mig = (
+            "Database Migrations: flag TRUNCATE (HIGH), DROP TABLE/COLUMN without a backup step or explicit data-loss comment (HIGH), "
+            "locking ALTER TABLE ADD COLUMN NOT NULL without DEFAULT (HIGH), CREATE INDEX without CONCURRENTLY (MEDIUM), "
+            "foreign keys without NOT VALID (MEDIUM), missing IF [NOT] EXISTS where idempotency matters (MEDIUM), "
+            "column/table renames without matching application updates in the PR (MEDIUM), mixed schema+data migrations (MEDIUM), "
+            "and string-concatenated SQL in data migrations (HIGH)."
+        )
+        if uses_dbmate:
+            mig += (
+                " Because this repo uses dbmate, also verify -- migrate:up and -- migrate:down both exist and match (HIGH) "
+                "and filenames follow YYYYMMDDHHMMSS_description.sql (MEDIUM)."
+            )
+        items.append(mig)
+    if has_conventions:
+        items.append("Convention Compliance: explicit violations of rules in <conventions>.")
+    items.append(
+        "Pattern Divergence & Platform Circumvention: flag bypassing or re-implementing shared helpers, "
+        "auth/validation guards, feature-flag/rollout mechanisms (e.g., ad-hoc NODE_ENV, env-var, or workflow toggles), "
+        "or domain workflows evidenced in <platform-primitives>, <conventions>, or <file-context> (HIGH), "
+        "and duplicated sources of truth such as enums, constants, or lockfile/config lists (MEDIUM)."
+    )
+    items.append(
+        "Assertive Comments: comments asserting system invariants to justify bypassing safety checks are claims, "
+        "not evidence — verify them against <file-context>, <conventions>, and <platform-primitives>."
+    )
+    return "\n".join(f"{i}. {text}" for i, text in enumerate(items, start=1))
+
+
+def _severity_guide(min_severity, has_conventions=True):
+    conv_ref = "explicit violation of <conventions>, " if has_conventions else ""
+    lines = [
+        "- HIGH: Concrete bug producing wrong results or crashes, reachable security vulnerability, data loss/corruption risk, unintended breaking contract change, or circumvention of shared platform infrastructure (feature flags, RBAC/auth middleware, core domain workflows)",
+    ]
+    if min_severity in ("MEDIUM", "NIT"):
+        lines.append(
+            f"- MEDIUM: Credible stability defect or race condition, reachable unhandled error/edge case, missing safety check, {conv_ref}duplicated source of truth, or unverified assertive comment justifying a bypass"
+        )
+    if min_severity == "NIT":
+        lines.append("- NIT: Sparse, concrete improvement — skip purely stylistic preferences")
+    lines.append(
+        f"Minimum severity to report: {min_severity}. Do not emit findings below {min_severity}, and do not inflate minor issues to meet the threshold."
+    )
+    return "\n".join(lines)
+
+
+def build_prompt(
+    diff,
+    guidelines,
+    extra_instructions="",
+    incremental=False,
+    last_reviewed_sha="",
+    full_diff="",
+    file_context="",
+    pr_title="",
+    pr_body="",
+    min_severity="MEDIUM",
+    platform_primitives="",
+    prior_comments="",
+    changed_files=(),
+    uses_dbmate=False,
+):
+    today = datetime.datetime.now(tz=datetime.timezone.utc).date().isoformat()
+    has_conventions = bool(guidelines and guidelines.strip())
+    has_platform_docs = bool(platform_primitives and platform_primitives.strip())
+
     preamble = (
-        f"You are a code reviewer. Today's date is {today}. Review this pull request "
-        "diff for bugs, logic errors, race conditions, security vulnerabilities, "
-        "data-integrity and stability risks, and convention compliance."
+        f"You are a senior engineer performing a high-signal code review. Today's date is {today}. "
+        "Evaluate only changed lines in <diff> against the review lenses below."
     )
     if incremental:
         preamble += (
             f"\n\nThis is an incremental review of commits since {last_reviewed_sha[:7]}. "
-            "Focus exclusively on new and modified code."
+            "Focus exclusively on new and modified code in <diff>."
         )
+        if prior_comments:
+            preamble += (
+                " Do not re-flag unchanged code or items already resolved/answered in <prior-comments>. "
+                "In your JSON summary, briefly note whether prior findings from <prior-comments> were addressed or remain outstanding alongside your assessment of the new commits."
+            )
+
+    lenses_text = build_lenses_section(
+        include_migrations=_has_sql_migrations(changed_files),
+        uses_dbmate=uses_dbmate,
+        has_conventions=has_conventions,
+    )
+
+    evidence_sources = ["<diff>", "<file-context>"]
+    if has_conventions:
+        evidence_sources.append("<conventions>")
+    if has_platform_docs:
+        evidence_sources.append("<platform-primitives>")
+    sources_str = ", ".join(evidence_sources)
 
     prompt = f"""{preamble}
 
-RULES:
-- Only review changed lines (+ prefixed in the diff) — do not flag pre-existing issues
-- Examine every changed file and report every genuine issue, not just the first one you find
-- The diff shows only changed hunks, not whole files. Never claim an import, definition, or symbol is missing based only on its absence from the diff — it may exist in unchanged code
-- Do not suggest version upgrades, package migrations, or specific version numbers for ANY dependency (GitHub Actions, npm, pip, Docker images, etc.) — you lack real-time knowledge of releases and your suggestions may be incorrect, outdated, or nonexistent
+REVIEW LENSES:
+{lenses_text}
+
+PRECISION RULES (evidence over speculation):
+- Every HIGH or MEDIUM finding MUST cite a concrete code path, failure mode, or source-of-truth mismatch verified directly from {sources_str}
+- Do not invent platform primitives or conventions that are not visible in the provided context, and if a concern depends on an assumption about unseen files (callers, middleware, auth layers, schemas, config, or external libraries), DO NOT report it
+- Conversely, do not mark a PR clean just because its new code is internally consistent if it circumvents a shared helper, guard, feature-flag/rollout mechanism, or workflow that IS visible in {sources_str}
+- Only review changed lines (+ prefixed in <diff>) — do not flag pre-existing issues unless the PR makes them worse
+- No praise-only findings; emit findings only for actionable issues
+- Do not flag speculative edge cases that are already guarded or impossible given the surrounding types and control flow
+- Do not flag style preferences, naming nits, or refactoring ideas unless they violate an explicit rule in <conventions> or cause a real bug
+- Respect the PR's stated intent in <pr-context> — do not flag intentional changes as bugs or breaking changes
+- Never claim an import, definition, or symbol is missing unless verified in <file-context>; diff hunks alone omit unchanged lines
+- Do not suggest version upgrades, package migrations, or specific version numbers for ANY dependency (GitHub Actions, npm, pip, Docker images, etc.)
 - Never claim a specific version fixes a vulnerability unless the fix version is explicitly stated in the diff itself
+- Prefer returning verdict "clean" with an empty findings list over padding with weak or uncertain findings
+- Examine every changed file and report every genuine issue that meets the severity bar
 - Return ONLY a JSON object — no markdown fences, no explanation
 - If no issues found, return: {{"verdict": "clean", "summary": "one sentence", "findings": []}}
 
 {SCHEMA_INSTRUCTIONS}
 
 Severity guide:
-- HIGH: Bug that produces wrong results or crashes, security vulnerability, data loss or corruption risk, breaking change
-- MEDIUM: Race condition, unhandled edge case, stability concern, missing safety check, convention violation
-- NIT: Minor improvement — only include if truly worth mentioning
+{_severity_guide(min_severity, has_conventions=has_conventions)}
+"""
 
+    if pr_title or pr_body:
+        pr_parts = []
+        if pr_title:
+            pr_parts.append(f"Title: {pr_title}")
+        if pr_body:
+            pr_parts.append(f"Description:\n{pr_body}")
+        prompt += "\n<pr-context>\n" + "\n".join(pr_parts) + "\n</pr-context>\n"
+
+    if has_conventions:
+        prompt += f"""
 <conventions>
 {guidelines}
 </conventions>
+"""
+    if has_platform_docs:
+        prompt += f"""
+<platform-primitives>
+{platform_primitives}
+</platform-primitives>
 """
     if extra_instructions:
         prompt += f"""
@@ -548,39 +1136,81 @@ Severity guide:
 {extra_instructions}
 </extra-instructions>
 """
+    if incremental and prior_comments:
+        prompt += f"""
+<prior-comments>
+{prior_comments}
+</prior-comments>
+"""
     prompt += f"""
 <diff>
 {diff}
 </diff>"""
+    if file_context:
+        prompt += f"""
+
+The <file-context> below provides read-only surrounding code from the checked-out PR head (with line numbers) so you can verify imports, types, guards, helpers, and callers. Report findings ONLY for changed lines in <diff>.
+<file-context>
+{file_context}
+</file-context>"""
     if incremental and full_diff:
         prompt += f"""
 
-The <diff> above contains only the commits being reviewed. The full PR diff is provided below as read-only context for imports, definitions, and related changes. Report findings ONLY for lines in <diff>.
+The <diff> above contains only the commits being reviewed. The full PR diff is provided below as read-only context for related changes in this PR. Report findings ONLY for lines in <diff>.
 <full-pr-diff>
 {full_diff}
 </full-pr-diff>"""
     return prompt
 
 
-def build_generation_config(model, diff_line_count):
-    # Gemini 3.x uses thinkingLevel and degrades if temperature is lowered below
-    # 1.0; Gemini 2.5 has no thinkingLevel and benefits from low temperature for
-    # deterministic JSON. Branch so an overridden 2.5 model still works.
-    if model.startswith("gemini-3"):
-        level = "high" if diff_line_count > THINKING_HIGH_DIFF_LINES else "medium"
-        return {"thinkingConfig": {"thinkingLevel": level}}
-    return {"temperature": 0.1}
+def _uses_thinking_level(model):
+    # Gemini 3.x, 4.x, and elemental models (e.g. gemini-helium) use thinkingLevel
+    # and degrade when temperature is lowered below 1.0. Legacy 1.x/2.x models do not.
+    return not model.startswith(("gemini-1", "gemini-2"))
+
+
+def build_generation_config(model, diff_line_count, thinking_level="auto", structured_output=False):
+    if _uses_thinking_level(model):
+        requested = (thinking_level or "auto").strip().lower()
+        if requested in VALID_THINKING_LEVELS:
+            level = requested
+        else:
+            level = "high" if diff_line_count > THINKING_HIGH_DIFF_LINES else "medium"
+        config = {"thinkingConfig": {"thinkingLevel": level}}
+    else:
+        config = {"temperature": 0.1}
+
+    if structured_output:
+        config["responseMimeType"] = "application/json"
+        if structured_output == "schema":
+            config["responseJsonSchema"] = REVIEW_RESPONSE_SCHEMA
+    return config
 
 
 def main():
     api_key = os.environ["GOOGLE_API_KEY"]
-    guidelines = os.environ.get("REVIEW_GUIDELINES", "")
-    model = os.environ.get("GEMINI_MODEL", "gemini-3.1-pro-preview")
+    trusted_base_ref = os.environ.get("TRUSTED_BASE_REF", "").strip() or None
+    skip_auto_discovery = os.environ.get("SKIP_UNTRUSTED_AUTO_DISCOVERY", "false") == "true"
+    guidelines_file = os.environ.get("GUIDELINES_FILE", ".github/review-guidelines.md")
+    if skip_auto_discovery:
+        guidelines = os.environ.get("REVIEW_GUIDELINES", "").strip()
+        platform_primitives = ""
+    else:
+        guidelines = load_conventions(
+            root_dir=".",
+            guidelines_file=guidelines_file,
+            extra_guidelines=os.environ.get("REVIEW_GUIDELINES", ""),
+            base_ref=trusted_base_ref,
+        )
+        platform_primitives = load_platform_primitives(root_dir=".", base_ref=trusted_base_ref)
+    model = os.environ.get("GEMINI_MODEL", DEFAULT_MODEL)
     min_severity = os.environ.get("MIN_SEVERITY", "MEDIUM").upper()
+    thinking_level = os.environ.get("THINKING_LEVEL", "auto").strip().lower()
     custom_prompt = os.environ.get("CUSTOM_PROMPT", "").strip()
     extra_instructions = os.environ.get("EXTRA_INSTRUCTIONS", "").strip()
     incremental = os.environ.get("INCREMENTAL", "false") == "true"
     last_reviewed_sha = os.environ.get("LAST_REVIEWED_SHA", "")
+    commit_id = os.environ.get("UG_HEAD_SHA", "").strip()
     min_rank = SEVERITY_RANK.get(min_severity, 1)
 
     with open("/tmp/pr.diff") as f:
@@ -591,6 +1221,8 @@ def main():
         sys.exit(0)
 
     fragments = read_fragments()
+    pr_title, pr_body = read_pr_meta()
+    prior_comments = read_prior_comments() if incremental else ""
 
     exclude_env = os.environ.get("EXCLUDE_PATHS", "").strip()
     if exclude_env.lower() == "none":
@@ -605,8 +1237,8 @@ def main():
     if not diff.strip():
         print("No reviewable code changes after path exclusions")
         write_payload(build_review_payload(
-            [], "Only excluded paths (docs, lockfiles) changed — no code to review.",
-            incremental, last_reviewed_sha, fragments, raw_diff,
+            [], "Only excluded paths (docs, lockfiles, generated files) changed — no code to review.",
+            incremental, last_reviewed_sha, fragments, raw_diff, commit_id=commit_id,
         ))
         sys.exit(0)
 
@@ -647,27 +1279,52 @@ def main():
                     new_ranges.append((ln, ln))
             valid_ranges[path] = new_ranges
 
-    if custom_prompt:
-        prompt = custom_prompt.replace("{diff}", diff).replace("{guidelines}", guidelines)
-        prompt = prompt.replace("{schema}", SCHEMA_INSTRUCTIONS)
-    else:
-        prompt = build_prompt(
-            diff, guidelines, extra_instructions, incremental,
-            last_reviewed_sha, filter_diff(full_diff, exclude_paths),
-        )
+    annotated_diff = annotate_diff(diff)
+    file_context = collect_file_context(valid_ranges, root_dir=".")
 
-    generation_config = build_generation_config(model, len(diff.splitlines()))
+    if custom_prompt:
+        prompt = custom_prompt.replace("{diff}", annotated_diff).replace("{guidelines}", guidelines)
+        prompt = prompt.replace("{schema}", SCHEMA_INSTRUCTIONS)
+        structured_mode = True
+    else:
+        filtered_full_diff = filter_diff(full_diff, exclude_paths)
+        uses_dbmate = _detect_dbmate(diff + "\n" + full_diff, root_dir=".", base_ref=trusted_base_ref)
+        prompt = build_prompt(
+            annotated_diff,
+            guidelines,
+            extra_instructions,
+            incremental,
+            last_reviewed_sha,
+            annotate_diff(filtered_full_diff) if filtered_full_diff else "",
+            file_context=file_context,
+            pr_title=pr_title,
+            pr_body=pr_body,
+            min_severity=min_severity,
+            platform_primitives=platform_primitives,
+            prior_comments=prior_comments,
+            changed_files=list(valid_ranges.keys()),
+            uses_dbmate=uses_dbmate,
+        )
+        structured_mode = "schema"
+
+    generation_config = build_generation_config(
+        model,
+        len(diff.splitlines()),
+        thinking_level=thinking_level,
+        structured_output=structured_mode,
+    )
 
     payload = json.dumps({
         "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": generation_config
+        "generationConfig": generation_config,
     })
 
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
     data = None
     last_error = None
-    for attempt in range(2):
+    max_attempts = len(RETRY_BACKOFF_SECONDS) + 1
+    for attempt in range(max_attempts):
         req = urllib.request.Request(url, data=payload.encode(), headers={
             "Content-Type": "application/json",
             "x-goog-api-key": api_key,
@@ -677,24 +1334,27 @@ def main():
                 data = json.loads(resp.read())
             break
         except urllib.error.HTTPError as e:
-            body = e.read().decode()
-            if e.code in (429, 503) and attempt == 0:
-                print(f"Gemini returned {e.code}, retrying in 30s...")
-                time.sleep(30)
+            body = e.read().decode(errors="replace")
+            if e.code in RETRYABLE_HTTP_CODES and attempt < len(RETRY_BACKOFF_SECONDS):
+                delay = RETRY_BACKOFF_SECONDS[attempt]
+                print(f"Gemini returned {e.code}, retrying in {delay}s...")
+                time.sleep(delay)
                 continue
             last_error = f"Gemini API error {e.code}: {body[:200]}"
             break
         except (socket.timeout, TimeoutError) as e:
-            if attempt == 0:
-                print(f"Gemini request timed out, retrying in 30s...")
-                time.sleep(30)
+            if attempt < len(RETRY_BACKOFF_SECONDS):
+                delay = RETRY_BACKOFF_SECONDS[attempt]
+                print(f"Gemini request timed out, retrying in {delay}s...")
+                time.sleep(delay)
                 continue
             last_error = f"Gemini request timed out: {e}"
             break
         except urllib.error.URLError as e:
-            if isinstance(e.reason, (socket.timeout, TimeoutError)) and attempt == 0:
-                print(f"Gemini request timed out, retrying in 30s...")
-                time.sleep(30)
+            if isinstance(e.reason, (socket.timeout, TimeoutError)) and attempt < len(RETRY_BACKOFF_SECONDS):
+                delay = RETRY_BACKOFF_SECONDS[attempt]
+                print(f"Gemini request timed out, retrying in {delay}s...")
+                time.sleep(delay)
                 continue
             last_error = f"Gemini request failed: {e}"
             break
@@ -703,18 +1363,25 @@ def main():
             break
 
     if data is None:
-        fail_with_payload(last_error or "Gemini request failed", incremental, last_reviewed_sha, fragments, diff)
+        fail_with_payload(last_error or "Gemini request failed", incremental, last_reviewed_sha, fragments, diff, commit_id=commit_id)
 
     if "error" in data:
         fail_with_payload(
             f"Gemini error: {data['error'].get('message', 'unknown')}",
-            incremental, last_reviewed_sha, fragments, diff,
+            incremental, last_reviewed_sha, fragments, diff, commit_id=commit_id,
         )
 
     candidates = data.get("candidates", [])
     if not candidates:
         reason = data.get("promptFeedback", {}).get("blockReason", "no candidates")
-        fail_with_payload(f"Gemini blocked: {reason}", incremental, last_reviewed_sha, fragments, diff)
+        fail_with_payload(f"Gemini blocked: {reason}", incremental, last_reviewed_sha, fragments, diff, commit_id=commit_id)
+
+    finish_reason = candidates[0].get("finishReason", "")
+    if finish_reason and finish_reason not in ("STOP", "FINISH_REASON_UNSPECIFIED"):
+        fail_with_payload(
+            f"Gemini stopped early (finishReason={finish_reason})",
+            incremental, last_reviewed_sha, fragments, diff, commit_id=commit_id,
+        )
 
     try:
         parts = candidates[0]["content"]["parts"]
@@ -724,7 +1391,7 @@ def main():
         )
         text = text.strip()
     except (KeyError, IndexError, StopIteration, TypeError):
-        fail_with_payload("Gemini response had unexpected structure", incremental, last_reviewed_sha, fragments, diff)
+        fail_with_payload("Gemini response had unexpected structure", incremental, last_reviewed_sha, fragments, diff, commit_id=commit_id)
 
     text = re.sub(r"^```(?:json)?\s*", "", text)
     text = re.sub(r"\s*```$", "", text)
@@ -736,17 +1403,17 @@ def main():
             reason = "Custom prompt did not produce valid JSON. Ensure your prompt requests the expected response schema."
         else:
             reason = f"Gemini returned non-JSON: {text[:200]}"
-        fail_with_payload(reason, incremental, last_reviewed_sha, fragments, diff)
+        fail_with_payload(reason, incremental, last_reviewed_sha, fragments, diff, commit_id=commit_id)
 
     findings = [f for f in result.get("findings", [])
                 if SEVERITY_RANK.get(f.get("severity", "NIT"), 2) <= min_rank]
 
-    findings = validate_findings(findings, valid_ranges)
+    findings = validate_findings(findings, valid_ranges, root_dir=".")
 
     summary = result.get("summary", "No issues found.")
 
     review_payload = build_review_payload(
-        findings, summary, incremental, last_reviewed_sha, fragments, diff
+        findings, summary, incremental, last_reviewed_sha, fragments, diff, commit_id=commit_id
     )
 
     write_payload(review_payload)
