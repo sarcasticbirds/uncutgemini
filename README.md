@@ -74,7 +74,7 @@ Every PR gets a single unified review comment covering:
 1. **Trivy scan** — scans for known vulnerabilities, writes a summary table
 2. **PR stats & metadata** — calculates PR size, detects root and nested lockfile changes, and captures PR title/description for intent context
 3. **Detect review scope** — checks for prior successful Uncut Gemini reviews; on subsequent pushes, fetches only the incremental diff (falling back to a full diff on rebase/force-push) plus prior bot review threads. Manual `workflow_dispatch` runs always perform a fresh full review
-4. **Context & conventions** — auto-loads `.github/review-guidelines.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.agents/rules/*.md`, `conventions/**/*.md`, and platform docs (`docs/ARCHITECTURE.md`, `docs/AUTH.md`), plus surrounding line-numbered code from the checked-out PR head
+4. **Context & conventions** — auto-loads `.github/review-guidelines.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.agents/rules/*.md`, `conventions/**/*.md`, and architecture/auth/security/rollout docs (root and `docs/`) from the trusted base branch, plus surrounding line-numbered code from the checked-out PR head
 5. **Gemini review** — sends the line-numbered diff and context to Gemini (`gemini-4-neon` by default) using structured JSON output and six review lenses (Security, Stability, Database Migrations, Conventions, Pattern Divergence, Assertive Comments)
 6. **Validate** — checks line numbers against diff ranges, strips invalid multi-line suggestions and no-op fixes, deduplicates findings
 7. **Post review** — submits one unified GitHub PR `COMMENT` review anchored to the reviewed commit, with inline comments and `suggestion` blocks (falling back to summary-only if GitHub rejects inline positions)

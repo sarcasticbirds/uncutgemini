@@ -65,6 +65,8 @@ runs:
         INPUT_PR_NUMBER: ${{ inputs.pr-number }}
         EVENT_PR_NUMBER: ${{ github.event.pull_request.number }}
         EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        EVENT_PR_AUTHOR: ${{ github.event.pull_request.user.login }}
       run: |
         PR_NUMBER="${INPUT_PR_NUMBER:-$EVENT_PR_NUMBER}"
         if [ -z "$PR_NUMBER" ]; then
@@ -75,8 +77,13 @@ runs:
           exit 1
         fi
         HEAD_SHA="${EVENT_HEAD_SHA}"
-        if [ -z "$HEAD_SHA" ]; then
-          HEAD_SHA=$(gh pr view "$PR_NUMBER" --json headRefOid --jq '.headRefOid')
+        BASE_SHA="${EVENT_BASE_SHA}"
+        PR_AUTHOR="${EVENT_PR_AUTHOR}"
+        if [ -z "$HEAD_SHA" ] || [ -z "$BASE_SHA" ] || [ -z "$PR_AUTHOR" ]; then
+          PR_META=$(gh pr view "$PR_NUMBER" --json headRefOid,baseRefOid,author)
+          HEAD_SHA="${HEAD_SHA:-$(printf '%s' "$PR_META" | jq -r '.headRefOid // empty')}"
+          BASE_SHA="${BASE_SHA:-$(printf '%s' "$PR_META" | jq -r '.baseRefOid // empty')}"
+          PR_AUTHOR="${PR_AUTHOR:-$(printf '%s' "$PR_META" | jq -r '.author.login // empty')}"
         fi
         if [ -z "$HEAD_SHA" ]; then
           echo "::error::Could not resolve HEAD SHA for PR #${PR_NUMBER}"
@@ -84,7 +91,13 @@ runs:
         fi
         echo "UG_PR_NUMBER=$PR_NUMBER" >> "$GITHUB_ENV"
         echo "UG_HEAD_SHA=$HEAD_SHA" >> "$GITHUB_ENV"
-        echo "Reviewing PR #${PR_NUMBER} at ${HEAD_SHA:0:7}"
+        if [ -n "$BASE_SHA" ]; then
+          echo "UG_BASE_SHA=$BASE_SHA" >> "$GITHUB_ENV"
+        fi
+        if [ -n "$PR_AUTHOR" ]; then
+          echo "UG_PR_AUTHOR=$PR_AUTHOR" >> "$GITHUB_ENV"
+        fi
+        echo "Reviewing PR #${PR_NUMBER} at ${HEAD_SHA:0:7} (base ${BASE_SHA:0:7})"
 
     # ── Checkout PR head ──────────────────────────────────────────
     - name: Checkout PR head
@@ -119,7 +132,7 @@ runs:
           exit 0
         fi
 
-        SEVS_JSON=$(printf '%s' "$TRIVY_SEVERITY" | jq -Rc 'split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))')
+        SEVS_JSON=$(printf '%s' "$TRIVY_SEVERITY" | jq -Rsc 'split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))')
         CRITICAL=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "CRITICAL")] | length' /tmp/trivy-results.json)
         HIGH=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity == "HIGH")] | length' /tmp/trivy-results.json)
         TOTAL_MATCHED=$(jq --argjson sevs "$SEVS_JSON" '[.Results[]?.Vulnerabilities[]? | select(.Severity as $s | $sevs | index($s))] | length' /tmp/trivy-results.json)
@@ -198,8 +211,8 @@ runs:
         # Fetch full PR diff once (reused by review step)
         gh pr diff "$PR_NUMBER" > /tmp/pr-full.diff 2>/dev/null || true
 
-        # Dependency diff (root and nested lockfile changes)
-        LOCKFILES="package-lock.json yarn.lock pnpm-lock.yaml bun.lock go.sum requirements.txt Pipfile.lock poetry.lock uv.lock Gemfile.lock Cargo.lock"
+        # Dependency diff (root and nested lockfile changes — kept in sync with DEFAULT_EXCLUDE_PATHS)
+        LOCKFILES="package-lock.json yarn.lock pnpm-lock.yaml bun.lock bun.lockb go.sum requirements.txt Pipfile.lock poetry.lock uv.lock Gemfile.lock Cargo.lock flake.lock manifest.lock"
         CHANGED_LOCKS=""
 
         for lockfile in $LOCKFILES; do
@@ -245,9 +258,17 @@ runs:
           exit 0
         fi
 
-        # Find the most recent successful Uncut Gemini review (ignore other bots and failed runs)
-        LAST_SHA=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews" \
-          --jq '[add // [] | .[] | select(.user.login == "github-actions[bot]" and ((.body // "") | contains("## Uncut Gemini")) and ((.body // "") | contains("### 🔍 Code Review — failed") | not))] | sort_by(.submitted_at) | last | .commit_id // empty' 2>/dev/null || true)
+        # Find prior Uncut Gemini reviews (ignore other bots and failed runs for LAST_SHA)
+        REVIEWS_JSON=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews" 2>/dev/null || echo '[]')
+        UG_REVIEW_IDS=$(printf '%s' "$REVIEWS_JSON" | jq -c '
+          [add // [] | .[] | select(.user.login == "github-actions[bot]" and ((.body // "") | contains("## Uncut Gemini"))) | .id]
+        ' 2>/dev/null || echo '[]')
+        echo "UG_REVIEW_IDS=$UG_REVIEW_IDS" >> "$GITHUB_ENV"
+
+        LAST_SHA=$(printf '%s' "$REVIEWS_JSON" | jq -r '
+          [add // [] | .[] | select(.user.login == "github-actions[bot]" and ((.body // "") | contains("## Uncut Gemini")) and ((.body // "") | contains("### 🔍 Code Review — failed") | not))]
+          | sort_by(.submitted_at) | last | .commit_id // empty
+        ' 2>/dev/null || true)
 
         if [ -n "$LAST_SHA" ] && [ "$LAST_SHA" = "$CURRENT_SHA" ]; then
           echo "Already reviewed at $CURRENT_SHA — skipping"
@@ -267,6 +288,8 @@ runs:
       env:
         GH_TOKEN: ${{ github.token }}
         PR_NUMBER: ${{ env.UG_PR_NUMBER }}
+        UG_REVIEW_IDS: ${{ env.UG_REVIEW_IDS }}
+        UG_PR_AUTHOR: ${{ env.UG_PR_AUTHOR }}
       run: |
         if [ ! -s /tmp/pr-full.diff ]; then
           gh pr diff "$PR_NUMBER" > /tmp/pr-full.diff 2>/dev/null || true
@@ -280,13 +303,25 @@ runs:
           if [ "$COMPARE_STATUS" = "ahead" ]; then
             printf '%s' "$COMPARE_JSON" | jq -r '.files[] | select(.patch != null) | "diff --git a/\(.filename) b/\(.filename)\n\(.patch)"' \
               > /tmp/pr.diff 2>/dev/null || true
-            # Fetch prior bot review comments and author replies so incremental
-            # reviews do not re-flag already-answered items
-            gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/comments" \
-              --jq '
+            # Fetch prior Uncut Gemini inline comments (by review ID) and trusted
+            # replies (OWNER/MEMBER/COLLABORATOR or PR author)
+            REVIEW_IDS_JSON="${UG_REVIEW_IDS:-[]}"
+            gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/comments" 2>/dev/null \
+              | jq --argjson rids "$REVIEW_IDS_JSON" --arg pr_author "$UG_PR_AUTHOR" '
                 (add // []) as $all
-                | ($all | map(select(.user.login == "github-actions[bot]" and .in_reply_to_id == null) | .id)) as $bot_roots
-                | $all | map(select((.id as $id | $bot_roots | index($id)) or ((.in_reply_to_id // -1) as $rid | $bot_roots | index($rid))))
+                | ($all | map(select(.in_reply_to_id == null and (.pull_request_review_id as $rid | $rids | index($rid))) | .id)) as $ug_roots
+                | $all | map(select(
+                    (.id as $id | $ug_roots | index($id))
+                    or (
+                      ((.in_reply_to_id // -1) as $parent | $ug_roots | index($parent))
+                      and (
+                        (.author_association == "OWNER")
+                        or (.author_association == "MEMBER")
+                        or (.author_association == "COLLABORATOR")
+                        or ($pr_author != "" and .user.login == $pr_author)
+                      )
+                    )
+                  ))
                 | map({path, line, original_line, user: {login: .user.login}, body})
               ' > /tmp/pr-prior-comments.json 2>/dev/null || true
           else
@@ -310,6 +345,7 @@ runs:
       shell: bash
       continue-on-error: true
       env:
+        GH_TOKEN: ${{ github.token }}
         GOOGLE_API_KEY: ${{ inputs.google-api-key }}
         GEMINI_MODEL: ${{ inputs.model }}
         THINKING_LEVEL: ${{ inputs.thinking-level }}
@@ -318,9 +354,18 @@ runs:
         EXTRA_INSTRUCTIONS: ${{ inputs.extra-instructions }}
         EXCLUDE_PATHS: ${{ inputs.exclude-paths }}
         CUSTOM_PROMPT: ${{ inputs.custom-prompt }}
+        UG_BASE_SHA: ${{ env.UG_BASE_SHA }}
       run: |
-        if [ -f "$GUIDELINES_FILE" ]; then
-          export REVIEW_GUIDELINES="$(cat "$GUIDELINES_FILE")"
+        # Fetch the trusted base commit so conventions and platform docs are read
+        # from the base branch rather than untrusted PR head files
+        if [ -n "$UG_BASE_SHA" ]; then
+          if git cat-file -e "${UG_BASE_SHA}^{commit}" 2>/dev/null || \
+             git fetch --no-tags --depth=1 "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$UG_BASE_SHA" 2>/dev/null; then
+            export TRUSTED_BASE_REF="$UG_BASE_SHA"
+          else
+            echo "::warning::Could not fetch base commit ${UG_BASE_SHA:0:7}; skipping untrusted convention/platform doc auto-discovery"
+            export SKIP_UNTRUSTED_AUTO_DISCOVERY="true"
+          fi
         fi
         python3 ${{ github.action_path }}/review.py
 
@@ -339,7 +384,7 @@ runs:
             --method POST \
             --input /tmp/review-payload.json; then
             echo "::warning::Failed to post review with inline comments — retrying summary without inline comments"
-            jq '.comments = [] | .body = (.body + "\n\n*(Note: inline comments could not be attached by GitHub API; check workflow logs for details.)*")' \
+            jq 'del(.commit_id) | .comments = [] | .body = (.body + "\n\n*(Note: inline comments could not be attached by GitHub API; check workflow logs for details.)*")' \
               /tmp/review-payload.json > /tmp/review-payload-fallback.json
             gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews" \
               --method POST \

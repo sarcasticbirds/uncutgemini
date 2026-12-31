@@ -1,4 +1,4 @@
-import datetime, fnmatch, hashlib, json, os, random, re, socket, sys, time, urllib.request, urllib.error
+import datetime, fnmatch, hashlib, json, os, random, re, socket, subprocess, sys, time, urllib.request, urllib.error
 
 SEVERITY_RANK = {"HIGH": 0, "MEDIUM": 1, "NIT": 2}
 SEVERITY_ICON = {"HIGH": "🔴", "MEDIUM": "🟡", "NIT": "🔵"}
@@ -388,26 +388,75 @@ def read_prior_comments(path="/tmp/pr-prior-comments.json", max_chars=MAX_PRIOR_
     return "\n".join(lines)
 
 
-def _read_capped_files(root_dir, rel_paths, max_chars):
+PLATFORM_DOC_KEYWORDS = ("arch", "auth", "rbac", "security", "flag", "rollout", "permission")
+PLATFORM_DOC_PRIORITY = (
+    "ARCHITECTURE.md",
+    "AUTH.md",
+    "SECURITY.md",
+    "RBAC.md",
+    "FEATURE_FLAGS.md",
+    "docs/ARCHITECTURE.md",
+    "docs/AUTH.md",
+    "docs/SECURITY.md",
+    "docs/RBAC.md",
+    "docs/FEATURE_FLAGS.md",
+)
+
+
+def _git_list_files(root_dir, base_ref):
+    try:
+        proc = subprocess.run(
+            ["git", "ls-tree", "-r", "--name-only", base_ref],
+            cwd=root_dir,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    except (subprocess.SubprocessError, OSError):
+        return None
+
+
+def _git_read_file(root_dir, base_ref, rel_path):
+    try:
+        proc = subprocess.run(
+            ["git", "show", f"{base_ref}:{rel_path}"],
+            cwd=root_dir,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return proc.stdout
+    except (subprocess.SubprocessError, OSError, UnicodeDecodeError):
+        return None
+
+
+def _read_capped_files(root_dir, rel_paths, max_chars, base_ref=None):
     sections = []
     used = 0
     seen = set()
     for rel in rel_paths:
-        norm = os.path.normpath(rel)
+        norm = os.path.normpath(rel).replace(os.sep, "/")
         if norm in seen:
             continue
         seen.add(norm)
-        full = _safe_resolve_file(root_dir, rel)
-        if not full:
-            continue
-        try:
-            with open(full, encoding="utf-8") as f:
-                content = f.read().strip()
-        except (OSError, UnicodeDecodeError):
-            continue
+        if base_ref:
+            raw = _git_read_file(root_dir, base_ref, norm)
+            if raw is None:
+                continue
+            content = raw.strip()
+        else:
+            full = _safe_resolve_file(root_dir, rel)
+            if not full:
+                continue
+            try:
+                with open(full, encoding="utf-8") as f:
+                    content = f.read().strip()
+            except (OSError, UnicodeDecodeError):
+                continue
         if not content:
             continue
-        block = f"### {rel}\n{content}"
+        block = f"### {norm}\n{content}"
         if used + len(block) > max_chars:
             remaining = max_chars - used
             if remaining > 200:
@@ -418,8 +467,14 @@ def _read_capped_files(root_dir, rel_paths, max_chars):
     return "\n\n".join(sections)
 
 
-def load_conventions(root_dir=".", guidelines_file=".github/review-guidelines.md", extra_guidelines="", max_chars=MAX_CONVENTIONS_CHARS):
-    """Auto-discover repo conventions (review-guidelines, AGENTS/CLAUDE/GEMINI.md, .agents/rules, conventions/)."""
+def load_conventions(
+    root_dir=".",
+    guidelines_file=".github/review-guidelines.md",
+    extra_guidelines="",
+    max_chars=MAX_CONVENTIONS_CHARS,
+    base_ref=None,
+):
+    """Auto-discover repo conventions from trusted base_ref (or root_dir if unset)."""
     parts = []
     used = 0
     if extra_guidelines and extra_guidelines.strip():
@@ -432,35 +487,83 @@ def load_conventions(root_dir=".", guidelines_file=".github/review-guidelines.md
         candidates.append(guidelines_file)
     candidates.extend(["AGENTS.md", "CLAUDE.md", "GEMINI.md"])
 
-    root_abs = os.path.abspath(root_dir)
-    rules_dir = os.path.join(root_abs, ".agents", "rules")
-    if os.path.isdir(rules_dir):
-        for name in sorted(os.listdir(rules_dir)):
-            if name.endswith(".md"):
-                candidates.append(os.path.join(".agents", "rules", name))
-
-    for dirpath, dirnames, filenames in os.walk(root_abs):
-        dirnames[:] = [
-            d for d in sorted(dirnames)
-            if d not in {".git", "node_modules", ".venv", "vendor", "dist", "build", "__pycache__", ".flox"}
-        ]
-        rel_dir = os.path.relpath(dirpath, root_abs)
-        if "conventions" in rel_dir.split(os.sep):
-            for name in sorted(filenames):
+    if base_ref:
+        repo_files = _git_list_files(root_dir, base_ref) or []
+        for rel in sorted(repo_files):
+            if not rel.endswith(".md"):
+                continue
+            if rel.startswith(".agents/rules/") and rel.count("/") == 2:
+                candidates.append(rel)
+            elif "conventions" in rel.split("/")[:-1]:
+                candidates.append(rel)
+    else:
+        root_abs = os.path.abspath(root_dir)
+        rules_dir = os.path.join(root_abs, ".agents", "rules")
+        if os.path.isdir(rules_dir):
+            for name in sorted(os.listdir(rules_dir)):
                 if name.endswith(".md"):
-                    candidates.append(os.path.join(rel_dir, name))
+                    candidates.append(os.path.join(".agents", "rules", name))
+
+        for dirpath, dirnames, filenames in os.walk(root_abs):
+            dirnames[:] = [
+                d for d in sorted(dirnames)
+                if d not in {".git", "node_modules", ".venv", "vendor", "dist", "build", "__pycache__", ".flox"}
+            ]
+            rel_dir = os.path.relpath(dirpath, root_abs)
+            if "conventions" in rel_dir.split(os.sep):
+                for name in sorted(filenames):
+                    if name.endswith(".md"):
+                        candidates.append(os.path.join(rel_dir, name))
 
     remaining = max_chars - used
     if remaining > 200:
-        discovered = _read_capped_files(root_dir, candidates, remaining)
+        discovered = _read_capped_files(root_dir, candidates, remaining, base_ref=base_ref)
         if discovered:
             parts.append(discovered)
     return "\n\n".join(parts)
 
 
-def load_platform_primitives(root_dir=".", max_chars=MAX_PLATFORM_DOCS_CHARS):
-    """Load architecture and auth docs so Gemini can detect platform circumvention."""
-    return _read_capped_files(root_dir, ["docs/ARCHITECTURE.md", "docs/AUTH.md"], max_chars)
+def _is_platform_doc_path(rel_path):
+    norm = rel_path.replace(os.sep, "/")
+    if not norm.lower().endswith(".md"):
+        return False
+    parts = norm.split("/")
+    # Root-level docs or files under docs/
+    if len(parts) > 1 and parts[0].lower() != "docs":
+        return False
+    name = parts[-1].lower()
+    return any(kw in name for kw in PLATFORM_DOC_KEYWORDS)
+
+
+def load_platform_primitives(root_dir=".", max_chars=MAX_PLATFORM_DOCS_CHARS, base_ref=None):
+    """Discover architecture, auth, security, and rollout docs from trusted base_ref (or root_dir)."""
+    discovered = []
+    if base_ref:
+        repo_files = _git_list_files(root_dir, base_ref) or []
+        for rel in sorted(repo_files):
+            if _is_platform_doc_path(rel):
+                discovered.append(rel)
+    else:
+        root_abs = os.path.abspath(root_dir)
+        try:
+            for name in sorted(os.listdir(root_abs)):
+                if _is_platform_doc_path(name) and os.path.isfile(os.path.join(root_abs, name)):
+                    discovered.append(name)
+        except OSError:
+            pass
+        docs_dir = os.path.join(root_abs, "docs")
+        if os.path.isdir(docs_dir):
+            for dirpath, dirnames, filenames in os.walk(docs_dir):
+                dirnames[:] = sorted(dirnames)
+                for name in sorted(filenames):
+                    rel = os.path.relpath(os.path.join(dirpath, name), root_abs).replace(os.sep, "/")
+                    if _is_platform_doc_path(rel):
+                        discovered.append(rel)
+
+    # Order well-known priority docs first, then remaining keyword matches
+    priority_lower = {p.lower(): i for i, p in enumerate(PLATFORM_DOC_PRIORITY)}
+    discovered.sort(key=lambda p: (priority_lower.get(p.lower(), len(PLATFORM_DOC_PRIORITY)), p.lower()))
+    return _read_capped_files(root_dir, discovered, max_chars, base_ref=base_ref)
 
 
 def _extract_b_path(header_line):
@@ -518,7 +621,7 @@ def annotate_diff(diff_text):
     out = []
     new_line = None
     for line in diff_text.splitlines():
-        if line.startswith(("diff --git", "--- ", "+++ ", "index ", "new file ", "deleted file ", "rename ", "similarity ", "Binary files ")):
+        if line.startswith("diff --git"):
             new_line = None
             out.append(line)
         elif line.startswith("@@"):
@@ -538,9 +641,9 @@ def annotate_diff(diff_text):
 
 
 def _safe_resolve_file(root_dir, rel_path):
-    root_abs = os.path.abspath(root_dir)
-    target = os.path.abspath(os.path.join(root_abs, rel_path))
-    if not (target == root_abs or target.startswith(root_abs + os.sep)):
+    root_real = os.path.realpath(root_dir)
+    target = os.path.realpath(os.path.join(root_real, rel_path))
+    if not (target == root_real or target.startswith(root_real + os.sep)):
         return None
     if not os.path.isfile(target):
         return None
@@ -612,9 +715,14 @@ def collect_file_context(
 
 
 def _normalize_fix(fix):
-    fix = re.sub(r"^```\w*\s*", "", fix.strip())
-    fix = re.sub(r"\s*```$", "", fix)
-    return fix
+    text = fix.strip("\r\n")
+    fence_match = re.match(r"^[ \t]*```[^\r\n]*\r?\n(.*)\r?\n[ \t]*```[ \t]*$", text, re.DOTALL)
+    if fence_match:
+        return fence_match.group(1)
+    inline_match = re.match(r"^[ \t]*```[^\r\n]*\r?\n?([^\r\n]*?)\r?\n?```[ \t]*$", text)
+    if inline_match:
+        return inline_match.group(1)
+    return text
 
 
 def _is_noop_fix(root_dir, rel_path, start_line, line, fix):
@@ -842,53 +950,84 @@ def _has_sql_migrations(changed_files):
     return False
 
 
-def build_lenses_section(include_migrations=False, has_platform_docs=False):
-    lenses = [
-        "1. Security: command/shell/SQL/template injection, secrets/tokens in code or config, "
+def _detect_dbmate(diff_text, root_dir=None, base_ref=None):
+    """Detect whether the repo or diff uses dbmate (-- migrate:up markers)."""
+    if "-- migrate:up" in diff_text:
+        return True
+    if base_ref and root_dir:
+        repo_files = _git_list_files(root_dir, base_ref) or []
+        for rel in repo_files:
+            if rel.startswith("db/migrations/") and rel.endswith(".sql"):
+                content = _git_read_file(root_dir, base_ref, rel)
+                if content and "-- migrate:up" in content:
+                    return True
+                break
+    elif root_dir:
+        mig_dir = os.path.join(os.path.realpath(root_dir), "db", "migrations")
+        if os.path.isdir(mig_dir):
+            for name in sorted(os.listdir(mig_dir)):
+                if name.endswith(".sql"):
+                    full = _safe_resolve_file(root_dir, os.path.join("db", "migrations", name))
+                    if full:
+                        try:
+                            with open(full, encoding="utf-8") as f:
+                                if "-- migrate:up" in f.read(4096):
+                                    return True
+                        except (OSError, UnicodeDecodeError):
+                            pass
+                    break
+    return False
+
+
+def build_lenses_section(include_migrations=False, uses_dbmate=False, has_conventions=True):
+    items = [
+        "Security: command/shell/SQL/template injection, secrets/tokens in code or config, "
         "missing validation at trust boundaries, overly permissive CORS/IAM/permissions, weak crypto, "
         "missing authentication/authorization/tenant isolation.",
-        "2. Stability & Correctness: real bugs or logic errors, swallowed errors or silent fallbacks, "
+        "Stability & Correctness: real bugs or logic errors, swallowed errors or silent fallbacks, "
         "race conditions or shared mutable state, breaking API/schema/wire contracts, resource leaks, "
         "missing rollback or deployment safety.",
     ]
     if include_migrations:
-        lenses.append(
-            "3. Database Migrations (dbmate): verify -- migrate:up and -- migrate:down both exist and match; "
-            "flag TRUNCATE (HIGH), DROP TABLE/COLUMN without backup or comment (HIGH), Postgres ALTER TABLE ADD COLUMN NOT NULL without DEFAULT (HIGH), "
-            "CREATE INDEX without CONCURRENTLY (MEDIUM), FK without NOT VALID (MEDIUM), mixed schema+data migrations (MEDIUM), "
-            "string-concatenated SQL in data migrations (HIGH), and non-standard YYYYMMDDHHMMSS_description.sql naming (MEDIUM)."
+        mig = (
+            "Database Migrations: flag TRUNCATE (HIGH), DROP TABLE/COLUMN without a backup step or explicit data-loss comment (HIGH), "
+            "locking ALTER TABLE ADD COLUMN NOT NULL without DEFAULT (HIGH), CREATE INDEX without CONCURRENTLY (MEDIUM), "
+            "foreign keys without NOT VALID (MEDIUM), missing IF [NOT] EXISTS where idempotency matters (MEDIUM), "
+            "column/table renames without matching application updates in the PR (MEDIUM), mixed schema+data migrations (MEDIUM), "
+            "and string-concatenated SQL in data migrations (HIGH)."
         )
-    lenses.append(
-        "4. Convention Compliance: explicit violations of rules in <conventions>."
+        if uses_dbmate:
+            mig += (
+                " Because this repo uses dbmate, also verify -- migrate:up and -- migrate:down both exist and match (HIGH) "
+                "and filenames follow YYYYMMDDHHMMSS_description.sql (MEDIUM)."
+            )
+        items.append(mig)
+    if has_conventions:
+        items.append("Convention Compliance: explicit violations of rules in <conventions>.")
+    items.append(
+        "Pattern Divergence & Platform Circumvention: flag bypassing or re-implementing shared helpers, "
+        "auth/validation guards, feature-flag/rollout mechanisms (e.g., ad-hoc NODE_ENV, env-var, or workflow toggles), "
+        "or domain workflows evidenced in <platform-primitives>, <conventions>, or <file-context> (HIGH), "
+        "and duplicated sources of truth such as enums, constants, or lockfile/config lists (MEDIUM)."
     )
-    if has_platform_docs:
-        lenses.append(
-            "5. Pattern Divergence & Platform Circumvention: flag parallel re-implementations or bypasses of "
-            "existing feature flags/rollouts, RBAC/auth middleware, or domain workflows documented in <platform-primitives> (HIGH), "
-            "and duplicated sources of truth (MEDIUM)."
-        )
-    else:
-        lenses.append(
-            "5. Pattern Divergence: flag duplicated sources of truth or parallel implementations that bypass "
-            "shared helpers/guards visible in <file-context>."
-        )
-    lenses.append(
-        "6. Assertive Comments: comments asserting system invariants to justify bypassing safety checks are claims, "
-        "not evidence — verify them against <file-context> and <platform-primitives>."
+    items.append(
+        "Assertive Comments: comments asserting system invariants to justify bypassing safety checks are claims, "
+        "not evidence — verify them against <file-context>, <conventions>, and <platform-primitives>."
     )
-    return "\n".join(lenses)
+    return "\n".join(f"{i}. {text}" for i, text in enumerate(items, start=1))
 
 
-def _severity_guide(min_severity):
+def _severity_guide(min_severity, has_conventions=True):
+    conv_ref = "explicit violation of <conventions>, " if has_conventions else ""
     lines = [
         "- HIGH: Concrete bug producing wrong results or crashes, reachable security vulnerability, data loss/corruption risk, unintended breaking contract change, or circumvention of shared platform infrastructure (feature flags, RBAC/auth middleware, core domain workflows)",
     ]
     if min_severity in ("MEDIUM", "NIT"):
         lines.append(
-            "- MEDIUM: Credible stability defect or race condition, reachable unhandled error/edge case, missing safety check, explicit violation of <conventions>, duplicated source of truth, or unverified assertive comment justifying a bypass"
+            f"- MEDIUM: Credible stability defect or race condition, reachable unhandled error/edge case, missing safety check, {conv_ref}duplicated source of truth, or unverified assertive comment justifying a bypass"
         )
     if min_severity == "NIT":
-        lines.append("- NIT: Sparse, concrete improvement — skip purely stylistic preferences not backed by <conventions>")
+        lines.append("- NIT: Sparse, concrete improvement — skip purely stylistic preferences")
     lines.append(
         f"Minimum severity to report: {min_severity}. Do not emit findings below {min_severity}, and do not inflate minor issues to meet the threshold."
     )
@@ -909,8 +1048,12 @@ def build_prompt(
     platform_primitives="",
     prior_comments="",
     changed_files=(),
+    uses_dbmate=False,
 ):
     today = datetime.datetime.now(tz=datetime.timezone.utc).date().isoformat()
+    has_conventions = bool(guidelines and guidelines.strip())
+    has_platform_docs = bool(platform_primitives and platform_primitives.strip())
+
     preamble = (
         f"You are a senior engineer performing a high-signal code review. Today's date is {today}. "
         "Evaluate only changed lines in <diff> against the review lenses below."
@@ -918,13 +1061,26 @@ def build_prompt(
     if incremental:
         preamble += (
             f"\n\nThis is an incremental review of commits since {last_reviewed_sha[:7]}. "
-            "Focus exclusively on new and modified code in <diff>. Do not re-flag unchanged code or items already answered in <prior-comments>."
+            "Focus exclusively on new and modified code in <diff>."
         )
+        if prior_comments:
+            preamble += (
+                " Do not re-flag unchanged code or items already resolved/answered in <prior-comments>. "
+                "In your JSON summary, briefly note whether prior findings from <prior-comments> were addressed or remain outstanding alongside your assessment of the new commits."
+            )
 
     lenses_text = build_lenses_section(
         include_migrations=_has_sql_migrations(changed_files),
-        has_platform_docs=bool(platform_primitives),
+        uses_dbmate=uses_dbmate,
+        has_conventions=has_conventions,
     )
+
+    evidence_sources = ["<diff>", "<file-context>"]
+    if has_conventions:
+        evidence_sources.append("<conventions>")
+    if has_platform_docs:
+        evidence_sources.append("<platform-primitives>")
+    sources_str = ", ".join(evidence_sources)
 
     prompt = f"""{preamble}
 
@@ -932,8 +1088,9 @@ REVIEW LENSES:
 {lenses_text}
 
 PRECISION RULES (evidence over speculation):
-- Every HIGH or MEDIUM finding MUST cite a concrete code path, failure mode, or source-of-truth mismatch verified directly from <diff>, <file-context>, <conventions>, or <platform-primitives>
-- If a concern depends on an assumption about unseen files (callers, middleware, auth layers, schemas, config, or external libraries), DO NOT report it
+- Every HIGH or MEDIUM finding MUST cite a concrete code path, failure mode, or source-of-truth mismatch verified directly from {sources_str}
+- Do not invent platform primitives or conventions that are not visible in the provided context, and if a concern depends on an assumption about unseen files (callers, middleware, auth layers, schemas, config, or external libraries), DO NOT report it
+- Conversely, do not mark a PR clean just because its new code is internally consistent if it circumvents a shared helper, guard, feature-flag/rollout mechanism, or workflow that IS visible in {sources_str}
 - Only review changed lines (+ prefixed in <diff>) — do not flag pre-existing issues unless the PR makes them worse
 - No praise-only findings; emit findings only for actionable issues
 - Do not flag speculative edge cases that are already guarded or impossible given the surrounding types and control flow
@@ -950,7 +1107,7 @@ PRECISION RULES (evidence over speculation):
 {SCHEMA_INSTRUCTIONS}
 
 Severity guide:
-{_severity_guide(min_severity)}
+{_severity_guide(min_severity, has_conventions=has_conventions)}
 """
 
     if pr_title or pr_body:
@@ -961,12 +1118,13 @@ Severity guide:
             pr_parts.append(f"Description:\n{pr_body}")
         prompt += "\n<pr-context>\n" + "\n".join(pr_parts) + "\n</pr-context>\n"
 
-    prompt += f"""
+    if has_conventions:
+        prompt += f"""
 <conventions>
 {guidelines}
 </conventions>
 """
-    if platform_primitives:
+    if has_platform_docs:
         prompt += f"""
 <platform-primitives>
 {platform_primitives}
@@ -1031,13 +1189,20 @@ def build_generation_config(model, diff_line_count, thinking_level="auto", struc
 
 def main():
     api_key = os.environ["GOOGLE_API_KEY"]
+    trusted_base_ref = os.environ.get("TRUSTED_BASE_REF", "").strip() or None
+    skip_auto_discovery = os.environ.get("SKIP_UNTRUSTED_AUTO_DISCOVERY", "false") == "true"
     guidelines_file = os.environ.get("GUIDELINES_FILE", ".github/review-guidelines.md")
-    guidelines = load_conventions(
-        root_dir=".",
-        guidelines_file=guidelines_file,
-        extra_guidelines=os.environ.get("REVIEW_GUIDELINES", ""),
-    )
-    platform_primitives = load_platform_primitives(root_dir=".")
+    if skip_auto_discovery:
+        guidelines = os.environ.get("REVIEW_GUIDELINES", "").strip()
+        platform_primitives = ""
+    else:
+        guidelines = load_conventions(
+            root_dir=".",
+            guidelines_file=guidelines_file,
+            extra_guidelines=os.environ.get("REVIEW_GUIDELINES", ""),
+            base_ref=trusted_base_ref,
+        )
+        platform_primitives = load_platform_primitives(root_dir=".", base_ref=trusted_base_ref)
     model = os.environ.get("GEMINI_MODEL", DEFAULT_MODEL)
     min_severity = os.environ.get("MIN_SEVERITY", "MEDIUM").upper()
     thinking_level = os.environ.get("THINKING_LEVEL", "auto").strip().lower()
@@ -1123,6 +1288,7 @@ def main():
         structured_mode = True
     else:
         filtered_full_diff = filter_diff(full_diff, exclude_paths)
+        uses_dbmate = _detect_dbmate(diff + "\n" + full_diff, root_dir=".", base_ref=trusted_base_ref)
         prompt = build_prompt(
             annotated_diff,
             guidelines,
@@ -1137,6 +1303,7 @@ def main():
             platform_primitives=platform_primitives,
             prior_comments=prior_comments,
             changed_files=list(valid_ranges.keys()),
+            uses_dbmate=uses_dbmate,
         )
         structured_mode = "schema"
 
