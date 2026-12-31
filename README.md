@@ -26,7 +26,7 @@ jobs:
           google-api-key: ${{ secrets.GOOGLE_API_KEY }}
 ```
 
-That's it. Every PR gets a single unified review comment covering:
+That's it.
 
 ## Manual Trigger
 
@@ -72,22 +72,24 @@ Every PR gets a single unified review comment covering:
 ## How It Works
 
 1. **Trivy scan** — scans for known vulnerabilities, writes a summary table
-2. **PR stats** — calculates PR size, detects lockfile changes, summarizes dependency diffs
-3. **Detect review scope** — checks for prior Gemini reviews; if found, fetches only the incremental diff
-4. **Gemini review** — sends the diff to Gemini with a structured prompt requesting line-targeted findings
-5. **Validate** — checks Gemini's line numbers against the actual diff ranges, drops invalid findings
-6. **Post review** — submits one unified GitHub PR review combining all checks, with inline comments and `suggestion` blocks
+2. **PR stats & metadata** — calculates PR size, detects root and nested lockfile changes, and captures PR title/description for intent context
+3. **Detect review scope** — checks for prior successful Uncut Gemini reviews; on subsequent pushes, fetches only the incremental diff (falling back to a full diff on rebase/force-push) plus prior bot review threads. Manual `workflow_dispatch` runs always perform a fresh full review
+4. **Context & conventions** — auto-loads `.github/review-guidelines.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.agents/rules/*.md`, `conventions/**/*.md`, and platform docs (`docs/ARCHITECTURE.md`, `docs/AUTH.md`), plus surrounding line-numbered code from the checked-out PR head
+5. **Gemini review** — sends the line-numbered diff and context to Gemini (`gemini-4-neon` by default) using structured JSON output and six review lenses (Security, Stability, Database Migrations, Conventions, Pattern Divergence, Assertive Comments)
+6. **Validate** — checks line numbers against diff ranges, strips invalid multi-line suggestions and no-op fixes, deduplicates findings
+7. **Post review** — submits one unified GitHub PR `COMMENT` review anchored to the reviewed commit, with inline comments and `suggestion` blocks (falling back to summary-only if GitHub rejects inline positions)
 
 ## Inputs
 
 | Input | Required | Default | Description |
 |-------|----------|---------|-------------|
 | `google-api-key` | Yes | — | Google AI API key for Gemini |
-| `model` | No | `gemini-3.1-pro-preview` | Gemini model to use |
-| `guidelines-file` | No | `.github/review-guidelines.md` | Path to repo-specific review guidelines |
+| `model` | No | `gemini-4-neon` | Gemini model to use (e.g. `gemini-4-neon`, `gemini-4-carbon`, `gemini-3.8-flash`) |
+| `thinking-level` | No | `auto` | Thinking depth (`auto`, `minimal`, `low`, `medium`, `high`, `xhigh`). `auto` uses `medium` up to 1500 diff lines and `high` above |
+| `guidelines-file` | No | `.github/review-guidelines.md` | Path to repo-specific review guidelines (also auto-loads `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.agents/rules/*.md`, `conventions/**/*.md`) |
 | `min-severity` | No | `MEDIUM` | Minimum review severity: `HIGH`, `MEDIUM`, or `NIT` |
 | `extra-instructions` | No | — | Additional instructions appended to the review prompt |
-| `exclude-paths` | No | docs, markdown, lockfiles | Comma-separated path patterns excluded from review. Set to `none` to review everything |
+| `exclude-paths` | No | docs, markdown, lockfiles, minified/snapshots | Comma-separated path patterns excluded from review. Set to `none` to review everything |
 | `custom-prompt` | No | — | Full replacement prompt (`{diff}`, `{guidelines}`, `{schema}` placeholders) |
 | `trivy` | No | `true` | Run Trivy dependency scan |
 | `trivy-severity` | No | `CRITICAL,HIGH` | Trivy severity threshold |
@@ -157,9 +159,9 @@ Gemini findings appear as inline comments on the specific lines they reference, 
 
 - **Unified comment** — Trivy vulns, PR size, dependency changes, and code review all in one place
 - **Inline suggestions** — code findings appear on specific lines with one-click apply
-- **Incremental** — subsequent pushes only review new changes, skipping already-reviewed code
-- **Auto-approve** — clean PRs get an approval; PRs with findings get a non-blocking `COMMENT` review
-- **Graceful degradation** — invalid line numbers are dropped, Gemini API errors are warnings (never block merge)
+- **Incremental** — subsequent pushes only review new changes, skipping already-reviewed code (and falling back to a full review on rebase/force-push or manual `workflow_dispatch`)
+- **Non-blocking comments** — both clean reviews and reviews with findings post a `COMMENT` review (only Trivy blocks merge when configured)
+- **Graceful degradation** — invalid line numbers are dropped, Gemini API errors are warnings (never block merge), and GitHub 422 inline rejections fall back to posting the summary
 
 ## Migrating from Standalone review.py
 

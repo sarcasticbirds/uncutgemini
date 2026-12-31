@@ -1,5 +1,11 @@
+import os
+import tempfile
 import unittest
 from review import (
+    annotate_diff,
+    collect_file_context,
+    load_conventions,
+    load_platform_primitives,
     parse_diff_ranges,
     validate_findings,
     format_comment_body,
@@ -13,6 +19,8 @@ from review import (
     FINDINGS_QUOTES,
     FAILED_QUOTES,
     DEFAULT_EXCLUDE_PATHS,
+    DEFAULT_MODEL,
+    REVIEW_RESPONSE_SCHEMA,
     THINKING_HIGH_DIFF_LINES,
 )
 
@@ -340,6 +348,171 @@ class TestBuildGenerationConfig(unittest.TestCase):
     def test_gemini25_uses_low_temperature(self):
         config = build_generation_config("gemini-2.5-pro", 5000)
         self.assertEqual(config, {"temperature": 0.1})
+
+    def test_gemini4_uses_thinking_level(self):
+        self.assertEqual(
+            build_generation_config("gemini-4-neon", 100),
+            {"thinkingConfig": {"thinkingLevel": "medium"}},
+        )
+        self.assertEqual(
+            build_generation_config("gemini-4-carbon", THINKING_HIGH_DIFF_LINES + 1),
+            {"thinkingConfig": {"thinkingLevel": "high"}},
+        )
+        self.assertEqual(
+            build_generation_config("gemini-helium", 100),
+            {"thinkingConfig": {"thinkingLevel": "medium"}},
+        )
+
+    def test_explicit_thinking_level_override(self):
+        config = build_generation_config("gemini-4-neon", 100, thinking_level="xhigh")
+        self.assertEqual(config, {"thinkingConfig": {"thinkingLevel": "xhigh"}})
+
+    def test_structured_output_schema(self):
+        config = build_generation_config("gemini-4-neon", 100, structured_output="schema")
+        self.assertEqual(config["responseMimeType"], "application/json")
+        self.assertEqual(config["responseJsonSchema"], REVIEW_RESPONSE_SCHEMA)
+
+    def test_default_model_is_gemini4_neon(self):
+        self.assertEqual(DEFAULT_MODEL, "gemini-4-neon")
+
+
+class TestAnnotateDiff(unittest.TestCase):
+    def test_prefixes_new_file_line_numbers_and_skips_deletions(self):
+        diff = (
+            "diff --git a/a.py b/a.py\n"
+            "@@ -10,3 +10,4 @@ def f():\n"
+            " ctx1\n"
+            "-removed\n"
+            "+added1\n"
+            "+added2\n"
+            " ctx2\n"
+        )
+        annotated = annotate_diff(diff)
+        lines = annotated.splitlines()
+        self.assertIn("   10 |  ctx1", lines)
+        self.assertIn("      | -removed", lines)
+        self.assertIn("   11 | +added1", lines)
+        self.assertIn("   12 | +added2", lines)
+        self.assertIn("   13 |  ctx2", lines)
+
+
+class TestFileContextAndDiscovery(unittest.TestCase):
+    def test_collect_file_context_reads_full_small_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "app.py")
+            with open(src, "w") as f:
+                f.write("import os\ndef run():\n    return 1\n")
+            ctx = collect_file_context({"app.py": [(2, 3)]}, root_dir=tmp)
+            self.assertIn("=== app.py (3 lines) ===", ctx)
+            self.assertIn("    1 | import os", ctx)
+            self.assertIn("    3 |     return 1", ctx)
+
+    def test_collect_file_context_blocks_path_traversal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = collect_file_context({"../etc/passwd": [(1, 2)]}, root_dir=tmp)
+            self.assertEqual(ctx, "")
+
+    def test_load_conventions_discovers_repo_docs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "AGENTS.md"), "w") as f:
+                f.write("Rule: always use parameterized SQL.")
+            os.makedirs(os.path.join(tmp, ".agents", "rules"))
+            with open(os.path.join(tmp, ".agents", "rules", "sec.md"), "w") as f:
+                f.write("Rule: validate inputs.")
+            text = load_conventions(root_dir=tmp)
+            self.assertIn("always use parameterized SQL", text)
+            self.assertIn("validate inputs", text)
+
+    def test_load_platform_primitives_reads_arch_and_auth(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "docs"))
+            with open(os.path.join(tmp, "docs", "AUTH.md"), "w") as f:
+                f.write("Use requirePermission middleware.")
+            text = load_platform_primitives(root_dir=tmp)
+            self.assertIn("requirePermission middleware", text)
+
+
+class TestReviewQualitySafeguards(unittest.TestCase):
+    def setUp(self):
+        self.ranges = parse_diff_ranges(SAMPLE_DIFF)
+
+    def test_invalid_start_line_clears_suggested_fix(self):
+        findings = [{
+            "file": "src/app.py",
+            "line": 12,
+            "start_line": 5,
+            "severity": "HIGH",
+            "title": "Hardcoded password",
+            "description": "bad",
+            "suggested_fix": "line1\nline2",
+        }]
+        result = validate_findings(findings, self.ranges)
+        self.assertEqual(len(result), 1)
+        self.assertIsNone(result[0]["start_line"])
+        self.assertIsNone(result[0]["suggested_fix"])
+
+    def test_deduplicates_same_line_keeping_highest_severity(self):
+        findings = [
+            {"file": "src/app.py", "line": 12, "severity": "MEDIUM", "description": "med"},
+            {"file": "src/app.py", "line": 12, "severity": "HIGH", "description": "high"},
+        ]
+        result = validate_findings(findings, self.ranges)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["severity"], "HIGH")
+
+    def test_clears_noop_suggested_fix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "src"))
+            with open(os.path.join(tmp, "src", "app.py"), "w") as f:
+                f.write("\n".join(f"line_{i}" for i in range(1, 20)) + "\n")
+            findings = [{
+                "file": "src/app.py",
+                "line": 12,
+                "severity": "MEDIUM",
+                "description": "test",
+                "suggested_fix": "line_12",
+            }]
+            result = validate_findings(findings, self.ranges, root_dir=tmp)
+            self.assertEqual(len(result), 1)
+            self.assertIsNone(result[0]["suggested_fix"])
+
+    def test_format_comment_body_with_title(self):
+        finding = {"severity": "HIGH", "title": "SQL injection", "description": "Use $1."}
+        body = format_comment_body(finding)
+        self.assertTrue(body.startswith("### 🔴 HIGH: SQL injection"))
+
+    def test_prompt_includes_migrations_lens_only_for_sql_changes(self):
+        no_sql = build_prompt("d", "", changed_files=["src/app.py"])
+        with_sql = build_prompt("d", "", changed_files=["db/migrations/20260101_init.sql"])
+        self.assertNotIn("Database Migrations (dbmate)", no_sql)
+        self.assertIn("Database Migrations (dbmate)", with_sql)
+
+    def test_prompt_includes_pr_file_platform_and_prior_context(self):
+        prompt = build_prompt(
+            "d",
+            "G",
+            incremental=True,
+            last_reviewed_sha="abc1234",
+            file_context="FILE-CTX",
+            pr_title="Intentional v2 break",
+            pr_body="Drops legacy endpoint",
+            platform_primitives="Use requirePermission",
+            prior_comments="[a.py:10] @author: intentional",
+            min_severity="HIGH",
+        )
+        self.assertIn("<pr-context>", prompt)
+        self.assertIn("Intentional v2 break", prompt)
+        self.assertIn("<file-context>", prompt)
+        self.assertIn("FILE-CTX", prompt)
+        self.assertIn("<platform-primitives>", prompt)
+        self.assertIn("<prior-comments>", prompt)
+        self.assertIn("Minimum severity to report: HIGH", prompt)
+
+    def test_payload_includes_commit_id_when_provided(self):
+        payload = build_review_payload([], "ok", False, "", [], "d", commit_id="deadbeef")
+        self.assertEqual(payload["commit_id"], "deadbeef")
+        fail = build_failure_payload("err", False, "", [], "d", commit_id="deadbeef")
+        self.assertEqual(fail["commit_id"], "deadbeef")
 
 
 if __name__ == "__main__":
